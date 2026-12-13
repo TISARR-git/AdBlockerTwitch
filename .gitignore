@@ -1,3 +1,7 @@
 vod-proxy/
 .agents/
 dist/
+TwitchAndroid/
+logs/
+tests/tmp_logs/
+_metadata/

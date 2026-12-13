@@ -1,0 +1,12 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {"type": "block"},
+    "condition": {
+      "requestDomains": ["edge.ads.twitch.tv"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["xmlhttprequest", "media", "image", "script", "sub_frame"]
+    }
+  }
+]

@@ -102,7 +102,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 updateStatus(response.adBlockEnabled || response.vodUnlockEnabled || response.dvrEnabled);
 
-                adsBlockedEl.textContent = response.adsBlocked || 0;
+                if (adsBlockedEl) {
+                    adsBlockedEl.textContent = response.adsBlocked || 0;
+                }
                 if (vodsUnlockedEl) {
                     vodsUnlockedEl.textContent = response.vodsUnlocked || 0;
                 }
@@ -131,14 +133,17 @@ document.addEventListener('DOMContentLoaded', () => {
     // Update status UI
     function updateStatus(anyEnabled) {
         const dict = translations[currentLang] || translations.fr;
-        if (anyEnabled) {
-            statusIndicator.classList.remove('inactive');
-            statusIndicator.classList.add('active');
-            statusText.textContent = dict.status_active;
-        } else {
-            statusIndicator.classList.remove('active');
-            statusIndicator.classList.add('inactive');
-            statusText.textContent = dict.status_inactive;
+        if (statusIndicator) {
+            if (anyEnabled) {
+                statusIndicator.classList.remove('inactive');
+                statusIndicator.classList.add('active');
+            } else {
+                statusIndicator.classList.remove('active');
+                statusIndicator.classList.add('inactive');
+            }
+        }
+        if (statusText) {
+            statusText.textContent = anyEnabled ? dict.status_active : dict.status_inactive;
         }
     }
 

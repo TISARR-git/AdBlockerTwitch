@@ -3,89 +3,50 @@ const path = require('path');
 
 const BUILD_DIR = path.join(__dirname, 'dist');
 const CHROME_DIR = path.join(BUILD_DIR, 'chrome');
-const FIREFOX_DIR = path.join(BUILD_DIR, 'firefox');
 
-// Files/folders to exclude from the build copy
-const IGNORE_LIST = [
-    '.git',
-    '.github',
-    'dist',
-    'build.js',
-    'README.md',
-    'README_EN.md',
-    '.gitignore'
+// Explicit runtime allowlist: source notes and logs must never enter a release.
+const RUNTIME_FILES = [
+    'manifest.json',
+    'icons/icon16.png', 'icons/icon48.png', 'icons/icon128.png',
+    'popup/popup.html', 'popup/popup.css', 'popup/popup.js',
+    'scripts/background.js', 'scripts/network-rules.js',
+    'scripts/content.js', 'scripts/inject.js',
+    'scripts/twitch-interceptor.js',
+    'scripts/ad-surfaces.js', 'scripts/dvr-ui.js',
+    'scripts/chat-undelete.js', 'scripts/hls.min.js',
+    'rules/twitch-ads.json'
 ];
 
 function copyFolderSync(from, to) {
     if (!fs.existsSync(to)) {
         fs.mkdirSync(to, { recursive: true });
     }
-    const elements = fs.readdirSync(from);
-    for (const el of elements) {
-        if (IGNORE_LIST.includes(el)) continue;
-        const srcPath = path.join(from, el);
-        const destPath = path.join(to, el);
-        const stat = fs.lstatSync(srcPath);
-
-        if (stat.isFile()) {
-            fs.copyFileSync(srcPath, destPath);
-        } else if (stat.isDirectory()) {
-            copyFolderSync(srcPath, destPath);
-        }
+    for (const file of RUNTIME_FILES) {
+        const srcPath = path.join(from, file);
+        const destPath = path.join(to, file);
+        fs.mkdirSync(path.dirname(destPath), {recursive: true});
+        fs.copyFileSync(srcPath, destPath);
     }
 }
 
 function buildChrome() {
-    console.log('Building Chrome version...');
+    console.log('Building Chrome extension...');
     copyFolderSync(__dirname, CHROME_DIR);
-    console.log('✅ Chrome version ready.');
-}
-
-function buildFirefox() {
-    console.log('Building Firefox version...');
-    copyFolderSync(__dirname, FIREFOX_DIR);
-
-    // Patch manifest.json
-    const manifestPath = path.join(FIREFOX_DIR, 'manifest.json');
-    let manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-
-    // 1. Add the polyfill to the content script
-    if (manifest.content_scripts && manifest.content_scripts.length > 0) {
-        manifest.content_scripts[0].js.unshift('scripts/browser-polyfill.js');
-    }
-
-    // 2. Transform the background (service_worker -> scripts)
-    manifest.background = {
-        "scripts": ["scripts/browser-polyfill.js", "scripts/background.js"]
-    };
-
-    // 3. Add Firefox specific settings
-    manifest.browser_specific_settings = {
-        "gecko": {
-            "id": "twitch-adblocker-plus@tisarr.dev",
-            "strict_min_version": "109.0",
-            "data_collection_permissions": { "required": ["none"] }
-        }
-    };
-
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-
-    // Patch popup.html
-    const popupPath = path.join(FIREFOX_DIR, 'popup', 'popup.html');
-    let popupHtml = fs.readFileSync(popupPath, 'utf8');
-    popupHtml = popupHtml.replace('<script src="popup.js"></script>', '<script src="../scripts/browser-polyfill.js"></script>\n  <script src="popup.js"></script>');
-    fs.writeFileSync(popupPath, popupHtml);
-
-    console.log('✅ Firefox version ready.');
+    console.log('✅ Chrome version ready in dist/chrome.');
 }
 
 // Cleanup and compilation
 console.log('Cleaning build directory...');
+for (const file of RUNTIME_FILES) {
+    if (!fs.statSync(path.join(__dirname, file)).isFile()) throw new Error(`Missing runtime file: ${file}`);
+}
 if (fs.existsSync(BUILD_DIR)) {
+    if (fs.lstatSync(BUILD_DIR).isSymbolicLink() || path.dirname(fs.realpathSync(BUILD_DIR)) !== fs.realpathSync(__dirname)) {
+        throw new Error('Refusing to clean a build directory linked outside the project');
+    }
     fs.rmSync(BUILD_DIR, { recursive: true, force: true });
 }
 
 buildChrome();
-buildFirefox();
 
-console.log('🚀 Build successful. Ready for packaging!');
+console.log('🚀 Build successful. Extension ready for Chrome/Chromium!');

@@ -1,6 +1,5 @@
 // Twitch AdBlocker - Content Script
-// Injects vaft.js for ad blocking + inject.js for VOD unlock
-// CRITICAL: Must inject BEFORE Twitch creates its workers
+// Settings and diagnostics bridge. MAIN scripts are loaded by the manifest.
 
 (function () {
     'use strict';
@@ -32,34 +31,14 @@
         }
     }
 
-    // SYNCHRONOUS injection - must happen before Twitch loads
-    function injectScriptSync(scriptName, id) {
-        if (document.getElementById(id)) {
-            return;
-        }
-
-        if (!isExtensionValid()) {
-            return;
-        }
-
+    // Safe localStorage access for sandboxed iframes
+    function safeSetLocalStorage(key, value) {
         try {
-            // Create script element
-            const script = document.createElement('script');
-            script.id = id;
-            script.src = chrome.runtime.getURL(scriptName);
-            script.async = false; // [CRITICAL] Forces strict chronological execution order of injected scripts (inject.js first)
-
-            // Insert at the very beginning of the document
-            const target = document.head || document.documentElement;
-            if (target.firstChild) {
-                target.insertBefore(script, target.firstChild);
-            } else {
-                target.appendChild(script);
+            if (typeof window !== 'undefined' && window.localStorage) {
+                window.localStorage.setItem(key, value);
             }
-
-            console.log('[TwitchAdBlocker Content]', scriptName, 'injected');
         } catch (e) {
-            console.log('[TwitchAdBlocker Content] Injection error:', e.message);
+            // Silently ignore SecurityError or QuotaExceededError in restricted iframes
         }
     }
 
@@ -73,15 +52,20 @@
 
         try {
             chrome.runtime.sendMessage(message, (response) => {
-                if (chrome.runtime.lastError) {
-                    extensionValid = false;
-                    if (callback) callback({ success: false, error: chrome.runtime.lastError.message });
+                const lastError = chrome.runtime.lastError;
+                if (lastError) {
+                    if (lastError.message && lastError.message.includes('Extension context invalidated')) {
+                        extensionValid = false;
+                    }
+                    if (callback) callback({ success: false, error: lastError.message });
                 } else if (callback) {
                     callback(response);
                 }
             });
         } catch (e) {
-            extensionValid = false;
+            if (e.message && e.message.includes('Extension context invalidated')) {
+                extensionValid = false;
+            }
             if (callback) callback({ success: false, error: e.message });
         }
     }
@@ -110,6 +94,7 @@
     function broadcastSettings(settings) {
         window.postMessage({
             type: 'TWITCH_ADBLOCK_SETTINGS',
+            resources: { hlsJs: chrome.runtime.getURL('scripts/hls.min.js') },
             settings: {
                 adBlockEnabled: settings.adBlockEnabled !== false,
                 vodUnlockEnabled: settings.vodUnlockEnabled !== false,
@@ -122,21 +107,45 @@
     // Load initial settings and inject
     if (isExtensionValid()) {
         chrome.storage.local.get(['adBlockEnabled', 'vodUnlockEnabled', 'dvrEnabled', 'donationIconEnabled'], (result) => {
+            // Sync to localStorage for synchronous access on next reload
+            if (result.adBlockEnabled !== undefined) {
+                safeSetLocalStorage('twAdBlockEnabled', result.adBlockEnabled);
+            }
+            if (result.dvrEnabled !== undefined) {
+                safeSetLocalStorage('twDvrEnabled', result.dvrEnabled);
+            }
+            if (result.vodUnlockEnabled !== undefined) {
+                safeSetLocalStorage('twVodUnlockEnabled', result.vodUnlockEnabled);
+            }
+            if (result.donationIconEnabled !== undefined) {
+                safeSetLocalStorage('twDonationIconEnabled', result.donationIconEnabled);
+            }
+            
             // First broadcast to catch any instantly executing scripts
             broadcastSettings(result);
 
             // Listen for changes from the popup
             chrome.storage.onChanged.addListener((changes, namespace) => {
                 if (namespace === 'local') {
-                    const currentSettings = {};
                     let updated = false;
-                    for (let [key, { newValue }] of Object.entries(changes)) {
+                    for (const key of Object.keys(changes)) {
                         if (['adBlockEnabled', 'vodUnlockEnabled', 'dvrEnabled', 'donationIconEnabled'].includes(key)) {
-                            currentSettings[key] = newValue;
                             updated = true;
                         }
                     }
                     if (updated) {
+                        if (typeof changes.adBlockEnabled !== 'undefined') {
+                            safeSetLocalStorage('twAdBlockEnabled', changes.adBlockEnabled.newValue);
+                        }
+                        if (typeof changes.dvrEnabled !== 'undefined') {
+                            safeSetLocalStorage('twDvrEnabled', changes.dvrEnabled.newValue);
+                        }
+                        if (typeof changes.vodUnlockEnabled !== 'undefined') {
+                            safeSetLocalStorage('twVodUnlockEnabled', changes.vodUnlockEnabled.newValue);
+                        }
+                        if (typeof changes.donationIconEnabled !== 'undefined') {
+                            safeSetLocalStorage('twDonationIconEnabled', changes.donationIconEnabled.newValue);
+                        }
                         // Blend with existing unchanged settings
                         chrome.storage.local.get(['adBlockEnabled', 'vodUnlockEnabled', 'dvrEnabled', 'donationIconEnabled'], (latest) => {
                             broadcastSettings(latest);
@@ -151,12 +160,6 @@
         });
     }
 
-    // INJECT IMMEDIATELY - This is critical for hooking workers before Twitch creates them
-    // inject.js (VOD unlock) MUST be injected FIRST to hook fetch before vaft.js
-    injectScriptSync('scripts/inject.js', 'twitch-vod-injected');
-    injectScriptSync('scripts/vaft.js', 'twitch-vaft-injected');
-    injectScriptSync('scripts/dvr-ui.js', 'twitch-dvr-ui-injected');
-    injectScriptSync('scripts/chat-undelete.js', 'twitch-chat-undelete-injected');
 
     // Check for updates (only on main frame, not iframes)
     if (window === window.top && isExtensionValid()) {

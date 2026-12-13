@@ -1,7 +1,5 @@
 // Twitch AdBlocker - Background Service Worker
-
-let totalAdsBlocked = 0;
-let totalVodsUnlocked = 0;
+importScripts('network-rules.js');
 
 const GITHUB_API_URL = 'https://api.github.com/repos/TISARR-git/AdBlockerTwitch/releases/latest';
 const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -22,7 +20,7 @@ function compareVersions(remote, local) {
 
 async function checkForUpdate() {
   try {
-    const { lastUpdateCheck, updateDismissedVersion } = await chrome.storage.local.get(['lastUpdateCheck', 'updateDismissedVersion']);
+    const { lastUpdateCheck } = await chrome.storage.local.get(['lastUpdateCheck']);
     const now = Date.now();
 
     // Throttle: don't check more than once per interval
@@ -51,21 +49,11 @@ async function checkForUpdate() {
     const remoteVersion = release.tag_name || '';
     const localVersion = chrome.runtime.getManifest().version;
 
-    // Detect browser type (Firefox uses moz-extension://)
-    const isFirefox = chrome.runtime.getURL('').startsWith('moz-extension://');
-
-    // Find the correct asset based on the browser
+    // Find Chrome zip asset or fallback
     let downloadUrl = release.zipball_url;
     if (release.assets && release.assets.length > 0) {
-      if (isFirefox) {
-        // Priority: Look for Firefox .xpi (as defined in release.yml)
-        const fxAsset = release.assets.find(a => a.name.endsWith('.xpi'));
-        if (fxAsset) downloadUrl = fxAsset.browser_download_url;
-      } else {
-        // Priority: Look for Chrome .zip (specifically with 'Chrome' in name)
-        const chromeAsset = release.assets.find(a => a.name.includes('Chrome') && a.name.endsWith('.zip'));
-        if (chromeAsset) downloadUrl = chromeAsset.browser_download_url;
-      }
+      const zipAsset = release.assets.find(a => a.name.endsWith('.zip'));
+      if (zipAsset) downloadUrl = zipAsset.browser_download_url;
     }
 
     await chrome.storage.local.set({
@@ -201,11 +189,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'adBlocked') {
-    totalAdsBlocked++;
     chrome.storage.local.get(['adsBlocked'], (result) => {
       const newCount = (result.adsBlocked || 0) + 1;
       chrome.storage.local.set({ adsBlocked: newCount }, () => {
-        console.log('[TwitchAdBlocker BG] Total ads blocked:', newCount);
         sendResponse({ adsBlocked: newCount });
       });
     });
@@ -213,11 +199,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'vodUnlocked') {
-    totalVodsUnlocked++;
     chrome.storage.local.get(['vodsUnlocked'], (result) => {
       const newCount = (result.vodsUnlocked || 0) + 1;
       chrome.storage.local.set({ vodsUnlocked: newCount }, () => {
-        console.log('[TwitchAdBlocker BG] Total VODs unlocked:', newCount);
         sendResponse({ vodsUnlocked: newCount });
       });
     });

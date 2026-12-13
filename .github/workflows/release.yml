@@ -20,10 +20,10 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install dependencies
-        run: npm install web-ext -g
+      - name: Test extension
+        run: npm test
 
-      - name: Build both versions
+      - name: Build extension
         run: node build.js
 
       - name: Zip Chrome version
@@ -31,17 +31,9 @@ jobs:
           cd dist/chrome
           zip -r ../TwitchAdBlocker-Chrome.zip .
 
-      - name: Sign Firefox extension
-        run: web-ext sign --source-dir dist/firefox/ --channel unlisted --api-key ${{ secrets.AMO_JWT_ISSUER }} --api-secret ${{ secrets.AMO_JWT_SECRET }} --timeout 1200000
-
-      - name: Rename downloaded Firefox XPI
-        run: |
-          mv web-ext-artifacts/*.xpi dist/TwitchAdBlocker-Firefox.xpi
-
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/TwitchAdBlocker-Chrome.zip
-            dist/TwitchAdBlocker-Firefox.xpi
           generate_release_notes: true

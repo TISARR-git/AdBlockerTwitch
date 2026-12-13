@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Twitch AdBlocker+",
-  "version": "1.1.1",
+  "version": "1.2.4",
   "description": "Block Twitch ads + Watch sub-only VODs for free",
   "permissions": [
     "storage",
+    "declarativeNetRequest",
     "downloads"
   ],
   "host_permissions": [
@@ -14,7 +15,27 @@
   "background": {
     "service_worker": "scripts/background.js"
   },
+  "declarative_net_request": {
+    "rule_resources": [
+      {"id": "twitch_ad_endpoints", "enabled": true, "path": "rules/twitch-ads.json"}
+    ]
+  },
   "content_scripts": [
+    {
+      "matches": [
+        "*://*.twitch.tv/*"
+      ],
+      "js": [
+        "scripts/inject.js",
+        "scripts/twitch-interceptor.js",
+        "scripts/ad-surfaces.js",
+        "scripts/dvr-ui.js",
+        "scripts/chat-undelete.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
     {
       "matches": [
         "*://*.twitch.tv/*"
@@ -23,16 +44,14 @@
         "scripts/content.js"
       ],
       "run_at": "document_start",
+      "world": "ISOLATED",
       "all_frames": true
     }
   ],
   "web_accessible_resources": [
     {
       "resources": [
-        "scripts/vaft.js",
-        "scripts/inject.js",
-        "scripts/dvr-ui.js",
-        "scripts/chat-undelete.js"
+        "scripts/hls.min.js"
       ],
       "matches": [
         "*://*.twitch.tv/*"

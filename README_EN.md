@@ -6,7 +6,7 @@
 
   [![Latest Version](https://img.shields.io/github/v/release/TISARR-git/AdBlockerTwitch?label=version)](https://github.com/TISARR-git/AdBlockerTwitch/releases)
   [![Platform](https://img.shields.io/badge/Chrome-orange?logo=googlechrome&logoColor=white)](https://www.google.com/chrome/)
-  [![Platform](https://img.shields.io/badge/Firefox-red?logo=firefoxbrowser&logoColor=white)](https://www.mozilla.org/firefox/)
+  [![Platform](https://img.shields.io/badge/Chromium-blue?logo=brave&logoColor=white)](https://brave.com/)
   [![Ko-Fi](https://img.shields.io/badge/Ko--fi-Support%20the%20project-FF5E5B?style=flat&logo=ko-fi&logoColor=white)](https://ko-fi.com/tisarr)
 </div>
 
@@ -14,10 +14,10 @@
 
 ## ✨ Main Features
 
-* 🚫 **Ad Blocking (Zero-Ad)**: Intercepts and blocks Twitch ads seamlessly without quality loss or loading screens. Keeps the live stream smooth.
+* 🚫 **Ad Blocking (Zero-Ad)**: Intercepts and blocks Twitch ads seamlessly without quality loss or loading screens (embed token method + segment stripping).
 * 🔓 **VOD Unlocker (Sub-Only)**: Bypasses channel restrictions to let you watch subscriber-only replays for free.
 * ⏪ **DVR Player (Live)**: Caches the live stream so you can rewind and fast-forward during a live broadcast. If you're already subscribed to the channel, it won't appear.
-* 🌐 **Cross-Browser**: Fully compatible with **Google Chrome** (and Chromium-based browsers like Brave/Edge) and **Mozilla Firefox**.
+* 🌐 **Chromium Compatibility**: Fully compatible with **Google Chrome**, **Brave**, **Microsoft Edge**, **Opera**, and all Chromium-based browsers.
 * 📥 **Auto Updates**: The extension automatically detects new versions on GitHub and prompts you for download.
 * 💬 **Chat Undelete (Anti-Moderation)**: Displays messages deleted by moderation in the Twitch chat.
 
@@ -25,18 +25,13 @@
 
 ## 🚀 Installation
 
-Because this extension uses advanced methods to counter the Twitch player, it must be installed manually. It is now compatible with **Chrome** and **Firefox**.
+Because this extension uses advanced methods to counter the Twitch player, it can be installed in developer mode on all Chromium-based browsers (Chrome, Brave, Edge, etc.).
 
 ### 🛠️ For Google Chrome (and Chromium browsers)
-1. **Download**: Download the `TwitchAdBlocker-Chrome.zip` file from the [latest Release](https://github.com/TISARR-git/AdBlockerTwitch/releases/latest) and extract it.
+1. **Download**: Download the `TwitchAdBlocker-Chrome.zip` file from the [latest Release](https://github.com/TISARR-git/AdBlockerTwitch/releases/latest) and extract it (or clone this repository).
 2. **Extensions**: Open `chrome://extensions/` in your browser.
 3. **Developer Mode**: Enable **"Developer mode"** in the top right.
 4. **Load**: Click on **"Load unpacked"** and select the extracted folder.
-
-### 🦊 For Mozilla Firefox
-1. **Download**: Download the `TwitchAdBlocker-Firefox.xpi` file from the [latest Release](https://github.com/TISARR-git/AdBlockerTwitch/releases/latest).
-2. **Extensions**: Open `about:addons` in Firefox.
-3. **Install**: Click on the gear icon (settings) and choose **"Install Add-on From File..."**. Select the `.xpi` file.
 
 ---
 
