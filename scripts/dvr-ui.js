@@ -43,8 +43,30 @@
         savedVolume: 1,         // [BUG-01] Persist saved volume
         savedMuted: false,      // [BUG-01] Persist saved mute state
         initializeForChannel: null,
+        thumbnailProvider: null,
         donationIconEnabled: safeGetLocalStorage('twDonationIconEnabled') !== 'false' // Show Ko-fi heart icon
     };
+
+    function resetThumbnailPreviewUi() {
+        if (dvrState.thumbnailProvider && typeof dvrState.thumbnailProvider.reset === 'function') {
+            dvrState.thumbnailProvider.reset();
+        }
+        const bar = document.getElementById(DVR_BAR_ID);
+        if (!bar) return;
+        const tooltip = bar.querySelector('.dvr-tooltip');
+        if (!tooltip) return;
+        tooltip.classList?.remove('has-preview', 'is-loading');
+        const sprite = tooltip.querySelector('.dvr-tooltip-sprite');
+        if (sprite) {
+            sprite.style.backgroundImage = '';
+            sprite.style.display = 'none';
+        }
+        const img = tooltip.querySelector('.dvr-tooltip-img');
+        if (img) {
+            img.removeAttribute?.('src');
+            img.style.display = 'none';
+        }
+    }
 
     // Listen for early sub status before UI initializes
     window.addEventListener('twitch-sub-status', (event) => {
@@ -118,6 +140,7 @@
                                 dvrState.qualityObserver.disconnect();
                                 dvrState.qualityObserver = null;
                             }
+                            resetThumbnailPreviewUi();
                             if (dvrState.isVodMode) switchToLive();
                         }
                     }
@@ -896,7 +919,14 @@
                         <div class="dvr-progress-played"></div>
                         <div class="dvr-progress-handle"></div>
                     </div>
-                    <div class="dvr-tooltip">00:00:00</div>
+                    <div class="dvr-tooltip">
+                        <div class="dvr-tooltip-preview">
+                            <div class="dvr-tooltip-sprite"></div>
+                            <img class="dvr-tooltip-img" alt="" draggable="false" />
+                            <div class="dvr-tooltip-loading"></div>
+                        </div>
+                        <span class="dvr-tooltip-time">00:00:00</span>
+                    </div>
                 </div>
                 <button class="dvr-live-btn">LIVE</button>
                 <a href="https://ko-fi.com/tisarr" target="_blank" class="dvr-donation-btn" id="dvr-donation-btn" title="Support the project">❤️</a>
@@ -997,7 +1027,13 @@
                 position: absolute;
                 bottom: 24px;
                 left: 0;
-                background: rgba(0,0,0,0.9);
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 5px;
+                background: rgba(18, 18, 22, 0.94);
+                border: 1px solid rgba(255,255,255,0.14);
+                box-shadow: 0 6px 18px rgba(0,0,0,0.6);
                 color: #fff;
                 padding: 4px 8px;
                 border-radius: 4px;
@@ -1009,6 +1045,58 @@
                 transform: translateX(-50%);
                 transition: opacity 0.1s ease;
                 z-index: 10000;
+            }
+            .dvr-tooltip.has-preview {
+                padding: 5px;
+                border-radius: 6px;
+            }
+            .dvr-tooltip-preview {
+                display: none;
+                position: relative;
+                width: 180px;
+                height: 101px;
+                border-radius: 4px;
+                overflow: hidden;
+                background: #0e0e10;
+            }
+            .dvr-tooltip.has-preview .dvr-tooltip-preview {
+                display: block;
+            }
+            .dvr-tooltip-sprite,
+            .dvr-tooltip-img {
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                display: none;
+            }
+            .dvr-tooltip-sprite {
+                background-repeat: no-repeat;
+            }
+            .dvr-tooltip-img {
+                object-fit: cover;
+            }
+            .dvr-tooltip-loading {
+                display: none;
+                position: absolute;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                height: 2px;
+                background: linear-gradient(90deg, rgba(145,71,255,0.2), #bf94ff, rgba(145,71,255,0.2));
+                background-size: 200% 100%;
+                animation: dvrThumbShimmer 1s linear infinite;
+            }
+            .dvr-tooltip.has-preview.is-loading .dvr-tooltip-loading {
+                display: block;
+            }
+            .dvr-tooltip-time {
+                font-variant-numeric: tabular-nums;
+                line-height: 1.2;
+            }
+            @keyframes dvrThumbShimmer {
+                0% { background-position: 200% 0; }
+                100% { background-position: -200% 0; }
             }
             .dvr-progress-container:hover .dvr-tooltip,
             .dvr-progress-container.dragging .dvr-tooltip {
@@ -1285,7 +1373,7 @@
             const resp = await fetch("https://gql.twitch.tv/gql", {
                 method: 'POST',
                 body: JSON.stringify({
-                    query: `query { video(id: "${vodId}") { seekPreviewsURL broadcastType } }`
+                    query: `query { video(id: "${vodId}") { seekPreviewsURL broadcastType status } }`
                 }),
                 headers: {
                     'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
@@ -1329,7 +1417,13 @@
                     return {
                         playlistUrl: playlistDataUrl,
                         duration: initialDuration || 0,
-                        createdAt: new Date().toISOString()
+                        createdAt: new Date().toISOString(),
+                        seekPreviewsURL: video.seekPreviewsURL,
+                        domain,
+                        vodSpecialID,
+                        broadcastType,
+                        status: video.status || null,
+                        vodId
                     };
                 }
             }
@@ -1432,15 +1526,72 @@
         // Event listeners
         const progressContainer = dvrBar.querySelector('.dvr-progress-container');
         const tooltip = dvrBar.querySelector('.dvr-tooltip');
+        const tooltipTime = dvrBar.querySelector('.dvr-tooltip-time');
+        const tooltipSprite = dvrBar.querySelector('.dvr-tooltip-sprite');
+        const tooltipImg = dvrBar.querySelector('.dvr-tooltip-img');
         const handleEl = dvrBar.querySelector('.dvr-progress-handle');
 
         if (progressContainer) {
             let isDragging = false;
+            let lastHoverPercent = 0;
+
+            function positionTooltip(percent, rectWidth) {
+                if (!tooltip) return;
+                const clamper = window.__twitchDvrThumbnails?.clampTooltipLeft;
+                if (typeof clamper === 'function') {
+                    const tipWidth = tooltip.offsetWidth || (tooltip.classList?.contains('has-preview') ? 190 : 72);
+                    const pos = clamper(percent, rectWidth, tipWidth);
+                    tooltip.style.left = `${pos.value}${pos.unit}`;
+                } else {
+                    tooltip.style.left = `${percent * 100}%`;
+                }
+            }
+
+            function applyTooltipPreview(result) {
+                if (!tooltip) return;
+                if (!result || result.type === 'unavailable') {
+                    tooltip.classList?.remove('is-loading');
+                    return;
+                }
+                if (result.type === 'loading') {
+                    tooltip.classList?.add('is-loading');
+                    return;
+                }
+                if (result.type === 'storyboard') {
+                    if (tooltipImg) {
+                        tooltipImg.style.display = 'none';
+                        tooltipImg.removeAttribute?.('src');
+                    }
+                    if (tooltipSprite) {
+                        tooltipSprite.style.backgroundImage = `url("${result.url}")`;
+                        tooltipSprite.style.backgroundPosition = `${result.bgPosX}px ${result.bgPosY}px`;
+                        tooltipSprite.style.backgroundSize = `${result.bgWidth}px ${result.bgHeight}px`;
+                        tooltipSprite.style.display = 'block';
+                    }
+                    tooltip.classList?.add('has-preview');
+                    tooltip.classList?.remove('is-loading');
+                } else if (result.type === 'image') {
+                    if (tooltipSprite) {
+                        tooltipSprite.style.display = 'none';
+                        tooltipSprite.style.backgroundImage = '';
+                    }
+                    if (tooltipImg) {
+                        tooltipImg.src = result.src;
+                        tooltipImg.style.display = 'block';
+                    }
+                    tooltip.classList?.add('has-preview');
+                    tooltip.classList?.remove('is-loading');
+                }
+                const rect = progressContainer.getBoundingClientRect?.();
+                if (rect) {
+                    positionTooltip(lastHoverPercent, rect.width);
+                }
+            }
 
             // Calculate time from mouse position
             function getTimeFromMousePos(e) {
                 const rect = progressContainer.getBoundingClientRect();
-                const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                const percent = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
                 const vodDuration = dvrState.isVodMode && dvrState.overlayVideo?.duration;
                 const duration = Number.isFinite(vodDuration) && vodDuration > 0
                     ? vodDuration : (dvrState.totalDuration || 0);
@@ -1477,12 +1628,20 @@
             // Update tooltip position and text
             function updateTooltip(e) {
                 const rect = progressContainer.getBoundingClientRect();
-                const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                const percent = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+                lastHoverPercent = percent;
                 const time = getTimeFromMousePos(e);
 
                 if (tooltip) {
-                    tooltip.textContent = formatTime(time);
-                    tooltip.style.left = `${percent * 100}%`;
+                    if (tooltipTime) {
+                        tooltipTime.textContent = formatTime(time);
+                    } else {
+                        tooltip.textContent = formatTime(time);
+                    }
+                    positionTooltip(percent, rect.width);
+                    if (dvrState.thumbnailProvider && typeof dvrState.thumbnailProvider.requestPreview === 'function') {
+                        dvrState.thumbnailProvider.requestPreview(time, applyTooltipPreview);
+                    }
                 }
 
                 // During drag, also move the handle visually
@@ -1493,6 +1652,11 @@
 
             // Mousemove for tooltip preview
             progressContainer.addEventListener('mousemove', updateTooltip);
+            progressContainer.addEventListener('mouseleave', () => {
+                if (!isDragging && dvrState.thumbnailProvider && typeof dvrState.thumbnailProvider.cancelPending === 'function') {
+                    dvrState.thumbnailProvider.cancelPending();
+                }
+            });
 
             // Click to seek
             progressContainer.addEventListener('click', (e) => {
@@ -1519,6 +1683,9 @@
                 if (isDragging) {
                     isDragging = false;
                     progressContainer.classList.remove('dragging');
+                    if (dvrState.thumbnailProvider && typeof dvrState.thumbnailProvider.cancelPending === 'function') {
+                        dvrState.thumbnailProvider.cancelPending();
+                    }
                     // Perform the actual seek on mouseup
                     handleSeek(e, progressContainer);
                 }
@@ -1609,6 +1776,7 @@
                     dvrState.qualityObserver.disconnect();
                     dvrState.qualityObserver = null;
                 }
+                resetThumbnailPreviewUi();
                 if (dvrState.isVodMode) switchToLive();
                 return;
             }
@@ -1652,6 +1820,7 @@
             dvrState.vodId = null;
             dvrState.vodPlaylistUrl = null;
             dvrState.isVodMode = false;
+            resetThumbnailPreviewUi();
             if (dvrState.domCheckInterval) {
                 clearInterval(dvrState.domCheckInterval);
                 dvrState.domCheckInterval = null;
@@ -1709,6 +1878,13 @@
                         dvrState.vodPlaylistUrl = vodData.playlistUrl;
                         dvrState.totalDuration = vodData.duration;
                         dvrState.enabled = true;
+
+                        if (window.__twitchDvrThumbnails?.DvrThumbnailProvider) {
+                            if (!dvrState.thumbnailProvider) {
+                                dvrState.thumbnailProvider = new window.__twitchDvrThumbnails.DvrThumbnailProvider();
+                            }
+                            dvrState.thumbnailProvider.configure(vodData);
+                        }
 
                         if (dvrState.isSubscriber === false) {
                             console.log('[DVR UI] DVR enabled (non-sub via token) - Duration:', formatTime(vodData.duration));
@@ -1802,6 +1978,7 @@
                     clearInterval(dvrState.domCheckInterval);
                     dvrState.domCheckInterval = null;
                 }
+                resetThumbnailPreviewUi();
             }
             updateDvrUI();
         }

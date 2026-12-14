@@ -12,7 +12,7 @@ const RUNTIME_FILES = [
     'scripts/background.js', 'scripts/network-rules.js',
     'scripts/content.js', 'scripts/inject.js',
     'scripts/twitch-interceptor.js',
-    'scripts/ad-surfaces.js', 'scripts/dvr-ui.js',
+    'scripts/ad-surfaces.js', 'scripts/dvr-thumbnails.js', 'scripts/dvr-ui.js',
     'scripts/chat-undelete.js', 'scripts/hls.min.js',
     'rules/twitch-ads.json'
 ];

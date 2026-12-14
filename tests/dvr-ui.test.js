@@ -36,14 +36,62 @@ class FakeElement {
         this.volume = 1;
         this.paused = false;
         this.played = false;
+        this._textContent = '';
 
         const classes = new Set(Array.isArray(classList) ? classList : [classList].filter(Boolean));
         this.classList = {
             has: (cls) => classes.has(cls),
             contains: (cls) => classes.has(cls),
-            add: (cls) => classes.add(cls),
-            remove: (cls) => classes.delete(cls)
+            add: (...clss) => clss.forEach(c => classes.add(c)),
+            remove: (...clss) => clss.forEach(c => classes.delete(c))
         };
+    }
+
+    get textContent() {
+        return this._textContent;
+    }
+    set textContent(val) {
+        this._textContent = String(val ?? '');
+    }
+
+    set innerHTML(html) {
+        this.children = [];
+        const stack = [this];
+        const tagRegex = /<\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+        let match;
+        while ((match = tagRegex.exec(html)) !== null) {
+            if (match[3] !== undefined) {
+                const txt = match[3].trim();
+                if (txt && stack.length > 0) {
+                    stack[stack.length - 1]._textContent += txt;
+                }
+                continue;
+            }
+            const full = match[0];
+            const tag = match[1].toUpperCase();
+            const attrsStr = match[2] || '';
+            if (full.startsWith('</')) {
+                if (stack.length > 1) stack.pop();
+                continue;
+            }
+            const el = new FakeElement(tag);
+            const attrRegex = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
+            let am;
+            while ((am = attrRegex.exec(attrsStr)) !== null) {
+                const [, k, v] = am;
+                if (k === 'id') el.id = v;
+                else if (k === 'class') el.className = v;
+                else el.attributes[k] = v;
+            }
+            stack[stack.length - 1].appendChild(el);
+            if (!full.endsWith('/>') && tag !== 'IMG') {
+                stack.push(el);
+            }
+        }
+    }
+
+    getBoundingClientRect() {
+        return { left: 0, width: 500, top: 0, height: 20 };
     }
 
     get className() {
@@ -508,3 +556,105 @@ class contextWindowCustomEvent {
         this.data = init.data;
     }
 }
+
+test('createDvrBar() includes thumbnail preview elements inside tooltip', () => {
+    const { dvrTest, domElements } = createDvrContext('/streamer1');
+    const { initDvrBar } = dvrTest;
+
+    const playerContainer = new FakeElement('DIV', 'player-container', ['video-player']);
+    const nativeVideo = new FakeElement('VIDEO', 'native-video');
+    playerContainer.appendChild(nativeVideo);
+    domElements.set('player-container', playerContainer);
+
+    initDvrBar();
+
+    const dvrBar = playerContainer.querySelector('#twitch-adblocker-dvr-bar');
+    assert.ok(dvrBar, 'DVR bar must be injected');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip'), 'Must include .dvr-tooltip');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip-preview'), 'Must include .dvr-tooltip-preview');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip-sprite'), 'Must include .dvr-tooltip-sprite');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip-img'), 'Must include .dvr-tooltip-img');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip-time'), 'Must include .dvr-tooltip-time');
+});
+
+test('off-stream navigation and DVR toggle-off reset thumbnailProvider and clear preview state', () => {
+    const { dvrTest, domElements, win } = createDvrContext('/streamer1');
+    const { dvrState, initDvrBar } = dvrTest;
+
+    const playerContainer = new FakeElement('DIV', 'player-container', ['video-player']);
+    const nativeVideo = new FakeElement('VIDEO', 'native-video');
+    playerContainer.appendChild(nativeVideo);
+    domElements.set('player-container', playerContainer);
+
+    initDvrBar();
+    const dvrBar = playerContainer.querySelector('#twitch-adblocker-dvr-bar');
+    domElements.set('twitch-adblocker-dvr-bar', dvrBar);
+
+    const tooltip = dvrBar.querySelector('.dvr-tooltip');
+    tooltip.classList.add('has-preview');
+
+    let resetCount = 0;
+    dvrState.thumbnailProvider = { reset: () => { resetCount++; } };
+
+    // 1. Off-stream navigation
+    win.location.pathname = '/directory';
+    win.location.href = 'https://www.twitch.tv/directory';
+    dvrState.initializeForChannel();
+    assert.ok(resetCount >= 1, 'Off-stream cleanup must call thumbnailProvider.reset()');
+    assert.equal(tooltip.classList.contains('has-preview'), false, 'has-preview must be cleared on reset');
+
+    // 2. Toggle DVR off via settings message
+    const countBeforeToggleOff = resetCount;
+    tooltip.classList.add('has-preview');
+    win.dispatchEvent(new contextWindowCustomEvent('message', {
+        data: {
+            type: 'TWITCH_ADBLOCK_SETTINGS',
+            settings: { dvrEnabled: false }
+        }
+    }));
+    assert.equal(resetCount, countBeforeToggleOff + 1, 'Disabling DVR via settings must call thumbnailProvider.reset()');
+    assert.equal(tooltip.classList.contains('has-preview'), false, 'has-preview must be cleared on DVR disable');
+});
+
+test('tooltip hover updates .dvr-tooltip-time without destroying .dvr-tooltip-preview and toggles .has-preview', () => {
+    const { dvrTest, domElements } = createDvrContext('/streamer1');
+    const { dvrState, initDvrBar } = dvrTest;
+
+    const playerContainer = new FakeElement('DIV', 'player-container', ['video-player']);
+    const nativeVideo = new FakeElement('VIDEO', 'native-video');
+    playerContainer.appendChild(nativeVideo);
+    domElements.set('player-container', playerContainer);
+
+    initDvrBar();
+
+    const dvrBar = playerContainer.querySelector('#twitch-adblocker-dvr-bar');
+    dvrState.totalDuration = 1000;
+    dvrState.thumbnailProvider = {
+        requestPreview: (time, cb) => {
+            cb({
+                type: 'storyboard',
+                url: 'https://cdn.example/high-0.jpg',
+                bgPosX: -180,
+                bgPosY: -101,
+                bgWidth: 900,
+                bgHeight: 1010
+            });
+        },
+        cancelPending: () => {},
+        reset: () => {}
+    };
+
+    const progress = dvrBar.querySelector('.dvr-progress-container');
+    const tooltip = dvrBar.querySelector('.dvr-tooltip');
+    const preview = dvrBar.querySelector('.dvr-tooltip-preview');
+    const sprite = dvrBar.querySelector('.dvr-tooltip-sprite');
+    const timeEl = dvrBar.querySelector('.dvr-tooltip-time');
+
+    progress.dispatchEvent({ type: 'mousemove', clientX: 250 });
+
+    assert.equal(timeEl.textContent, '00:08:20');
+    assert.ok(dvrBar.querySelector('.dvr-tooltip-preview') === preview, '.dvr-tooltip-preview must remain intact');
+    assert.equal(tooltip.classList.contains('has-preview'), true, '.has-preview must be set');
+    assert.equal(sprite.style.backgroundImage, 'url("https://cdn.example/high-0.jpg")');
+    assert.equal(sprite.style.backgroundPosition, '-180px -101px');
+});
