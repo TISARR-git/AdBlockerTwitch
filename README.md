@@ -14,9 +14,9 @@
 
 ## ✨ Fonctionnalités Principales
 
-* 🚫 **Blocage de Pubs (Zero-Ad)** : Intercepte et bloque les publicités Twitch de manière transparente sans perte de qualité ni écran d'attente (méthode de token embed + remplacement de segments).
+* 🚫 **Blocage de Pubs (Zero-Ad)** : Intercepte le flux HLS en direct, masque les publicités outstream et bloque les endpoints publicitaires (`declarativeNetRequest`) sans écran d'attente ni baisse de qualité.
 * 🔓 **Débloqueur de VODs (Sub-Only)** : Contourne les restrictions des chaînes pour vous permettre de regarder gratuitement les rediffusions réservées aux abonnés.
-* ⏪ **Lecteur DVR (Direct)** : Met en cache le direct pour vous permettre de reculer et d'avancer dans le stream en live. Si vous êtes déjà sub à la chaîne il ne s'affichera pas.
+* ⏪ **Lecteur DVR (Direct)** : Permet de reculer et d'avancer dans un stream en direct en s'appuyant sur la VOD en cours via `HLS.js`. Si vous êtes déjà sub à la chaîne, il ne s'affichera pas.
 * 🌐 **Compatibilité Chromium** : Entièrement compatible avec **Google Chrome**, **Brave**, **Microsoft Edge**, **Opera** et tous les navigateurs Chromium.
 * 📥 **Mises à jour Auto** : L'extension détecte automatiquement les nouvelles versions sur GitHub et vous propose de les télécharger.
 * 💬 **Chat Undelete (Anti-Modération)** : Affiche les messages supprimés par la modération dans le chat Twitch.
@@ -37,15 +37,19 @@ Puisque cette extension utilise des méthodes avancées pour contrer le lecteur 
 
 ## 🖥️ Développement et Compilation
 
-Si vous souhaitez modifier le code ou compiler vos propres versions :
+Si vous souhaitez modifier le code, lancer les tests ou compiler l'extension :
 
 1. Clonez le dépôt.
-2. Le code source principal se trouve à la racine (format Chrome).
-3. Lancez le script de build pour générer les versions spécifiques :
+2. Le code source principal se trouve à la racine (format Chrome Manifest V3).
+3. Exécutez la suite de tests unitaires :
+   ```bash
+   npm test
+   ```
+4. Lancez le script de build pour compiler l'extension :
    ```bash
    node build.js
    ```
-4. Les fichiers prêts à l'emploi se trouveront dans le dossier `dist/`.
+5. Les fichiers prêts à l'emploi se trouveront dans le dossier `dist/chrome/`.
 
 ---
 
@@ -61,14 +65,14 @@ Dès que l'extension est installée, elle agit silencieusement en arrière-plan 
 
 ## 🛠️ Détails Techniques
 
-L'extension utilise des injections synchrones (`document_start`) et des hooks sur les `WebWorkers` du lecteur Twitch pour intercepter les playlists HLS et en retirer les segments publicitaires avant qu'ils ne soient lus. 
+L'extension injecte ses scripts en `MAIN` world dès `document_start` (`scripts/twitch-interceptor.js` pour intercepter les `WebWorkers` et `fetch` sur les playlists HLS), bloque les requêtes publicitaires via `declarativeNetRequest` (`rules/twitch-ads.json`) et masque les lecteurs publicitaires outstream (`scripts/ad-surfaces.js`).
 
 ---
 
 ## ⚠️ Avertissements
 
 * **Mises à jour Twitch** : Twitch met occasionnellement à jour son lecteur vidéo pour contrer les bloqueurs. Si l'extension cesse de fonctionner, vérifiez les mises à jour sur le GitHub.
-* L'extension a été optimisée pour minimiser l'usage CPU, mais le `DVR` conserve des segments en mémoire cache ce qui peut affecter les appareils très peu performants.
+* L'extension a été optimisée pour minimiser l'usage CPU, mais le `DVR` ouvre un second lecteur `HLS.js` sur la VOD active lors d'un retour arrière, ce qui peut demander un peu plus de ressources sur les appareils très peu performants.
 
 ## 📄 Licence
 

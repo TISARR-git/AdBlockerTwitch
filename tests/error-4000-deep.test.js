@@ -1826,6 +1826,252 @@ test('Error #4000 Fix 29: Proactive Usher fallback ps4->popout->native and midro
     }
 });
 
+test('Error #4000 Fix 30a: 1440p Enhanced Broadcasting hybrid merge prefers popout/web auth when site/ps4 auth is capped at FULL_HD', async () => {
+    const usherUrlsCalled = [];
+    const diagEvents = [];
+    const ps4AnonMaster = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="TRANSCODESTACK",VALUE="Custom:2_Source_Max_1440p60_Total_14000000:9_Transcode_Max_1080p60_Total_17596000"',
+        '#EXT-X-SESSION-DATA:DATA-ID="CHANNEL-METADATA",VALUE="multitrack_video,multigroup_video"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-VARIANT-SOURCE="source"',
+        'https://edge.example/ps4_anon_1080p60.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=206953,CODECS="mp4a.40.2",STABLE-VARIANT-ID="audio_only",IVS-NAME="audio_only",IVS-VARIANT-SOURCE="source"',
+        'https://edge.example/ps4_anon_audio.m3u8'
+    ].join('\n');
+    const popoutAuthMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1440p60",IVS-NAME="1440p60",IVS-VARIANT-SOURCE="source"',
+        'https://edge.example/popout_auth_1440p60.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60",IVS-VARIANT-SOURCE="source"',
+        'https://edge.example/popout_auth_1080p60.m3u8'
+    ].join('\n');
+
+    const w = createWorkerFetchSandbox(async (u, opts) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            const body = JSON.parse(opts.body);
+            const hasAuth = Boolean(opts.headers?.Authorization);
+            const pt = body.variables.playerType;
+            const plat = body.variables.platform;
+            if (!hasAuth && pt === 'site' && plat === 'ps4') {
+                return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: JSON.stringify({ player_type: 'site', platform: 'ps4', user_id: null, maximum_resolution: 'FULL_HD' }), signature: 'sig_ps4_anon' } } }), { status: 200 });
+            }
+            if (hasAuth && pt === 'site' && plat === 'ps4') {
+                return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: JSON.stringify({ player_type: 'site', platform: 'ps4', user_id: 42, maximum_resolution: 'FULL_HD' }), signature: 'sig_ps4_auth_capped' } } }), { status: 200 });
+            }
+            if (hasAuth && pt === 'popout' && plat === 'web') {
+                return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: JSON.stringify({ player_type: 'popout', platform: 'web', user_id: 42, maximum_resolution: 'QUAD_HD' }), signature: 'sig_popout_auth_1440' } } }), { status: 200 });
+            }
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            usherUrlsCalled.push(s);
+            assert.equal(s.includes('sig_ps4_auth_capped'), false, 'Capped FULL_HD ps4 auth token must skip Usher fetch');
+            if (s.includes('sig_ps4_anon')) return new Response(ps4AnonMaster, { status: 200 });
+            if (s.includes('sig_popout_auth_1440')) return new Response(popoutAuthMaster, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    }, {
+        postMessage: (m) => { if (m?.key === 'AdBlockDiagnostic') diagEvents.push(m); }
+    });
+    w.AuthorizationHeader = 'OAuth user-auth-token';
+
+    const nativeTok = encodeURIComponent(JSON.stringify({ player_type: 'site', platform: 'web', user_id: 42, subscriber: false, hide_ads: false, maximum_resolution: 'QUAD_HD' }));
+    const rawUsherUrl = `https://usher.ttvnw.net/api/v2/channel/hls/gotaga.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true&supported_codecs=av1,h265,h264&cdm=wv&player_version=1.60.0&player_type=site&platform=web&token=${nativeTok}&sig=native_web_sig`;
+
+    const resp = await w.workerFetch(rawUsherUrl);
+    assert.equal(resp.status, 200);
+    const bodyText = await resp.text();
+    const variantUrls = bodyText.split('\n').filter(l => l.startsWith('https://'));
+    assert.deepEqual(variantUrls, [
+        'https://edge.example/popout_auth_1440p60.m3u8',
+        'https://edge.example/ps4_anon_1080p60.m3u8',
+        'https://edge.example/ps4_anon_audio.m3u8'
+    ], '1440p must appear first from popout auth while 1080p60 remains clean from ps4 anon without duplicates');
+    assert.equal(bodyText.includes('popout_auth_1080p60.m3u8'), false, 'Must never duplicate 1080p60 from authenticated master');
+
+    const si = w.StreamInfos['gotaga'];
+    assert.equal(si.proactiveProfile, 'site-ps4-anonymous');
+    assert.equal(si.proactiveHighResProfile, 'popout');
+    assert.deepEqual(Array.from(si.ResolutionList, r => r.Resolution), ['2560x1440', '1920x1080', 'audio_only']);
+    assert.ok(diagEvents.some(e => e.event === 'proactive-highres-merged' && e.channel === 'gotaga' && e.profile === 'popout'));
+});
+
+test('Error #4000 Fix 30b: 1440p hybrid merge prefers site/ps4 auth when site/ps4 auth delivers >1080p', async () => {
+    const ps4AnonMaster = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="TRANSCODESTACK",VALUE="Custom:2_Source_Max_1440p60"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60"',
+        'https://edge.example/ps4_anon_1080p60.m3u8'
+    ].join('\n');
+    const makeAuth1440Master = (tag) => [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1440p60"',
+        `https://edge.example/${tag}_1440p60.m3u8`,
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60"',
+        `https://edge.example/${tag}_1080p60.m3u8`
+    ].join('\n');
+
+    const w = createWorkerFetchSandbox(async (u, opts) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            const body = JSON.parse(opts.body);
+            const hasAuth = Boolean(opts.headers?.Authorization);
+            const sig = !hasAuth ? 'sig_ps4_anon' : (body.variables.platform === 'ps4' ? 'sig_ps4_auth' : 'sig_popout_auth');
+            return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: JSON.stringify({ maximum_resolution: hasAuth ? 'QUAD_HD' : 'FULL_HD' }), signature: sig } } }), { status: 200 });
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            if (s.includes('sig_ps4_anon')) return new Response(ps4AnonMaster, { status: 200 });
+            if (s.includes('sig_ps4_auth')) return new Response(makeAuth1440Master('ps4_auth'), { status: 200 });
+            if (s.includes('sig_popout_auth')) return new Response(makeAuth1440Master('popout_auth'), { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    });
+    w.AuthorizationHeader = 'OAuth user-auth-token';
+
+    const nativeTok = encodeURIComponent(JSON.stringify({ player_type: 'site', platform: 'web', user_id: 42, subscriber: false, hide_ads: false }));
+    const resp = await w.workerFetch(`https://usher.ttvnw.net/api/v2/channel/hls/hdchan.m3u8?allow_source=true&supported_codecs=av1,h265,h264&token=${nativeTok}&sig=native_sig`);
+    const bodyText = await resp.text();
+    assert.ok(bodyText.includes('https://edge.example/ps4_auth_1440p60.m3u8'), 'Must prefer site/ps4 auth when both deliver 1440p');
+    assert.equal(bodyText.includes('popout_auth_1440p60.m3u8'), false);
+    assert.equal(w.StreamInfos['hdchan'].proactiveHighResProfile, 'site-ps4');
+});
+
+test('Error #4000 Fix 30c: Cold-start fallback merges 1440p from origUsherUrl when AuthorizationHeader is not synced yet', async () => {
+    const ps4AnonMaster = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="CHANNEL-METADATA",VALUE="multitrack_video,multigroup_video"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60"',
+        'https://edge.example/ps4_anon_1080p60.m3u8'
+    ].join('\n');
+    const nativeMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1440p60"',
+        'https://edge.example/native_1440p60.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60"',
+        'https://edge.example/native_1080p60.m3u8'
+    ].join('\n');
+
+    let gqlCount = 0;
+    const w = createWorkerFetchSandbox(async (u) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            gqlCount++;
+            return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: JSON.stringify({ user_id: null, maximum_resolution: 'FULL_HD' }), signature: 'sig_ps4_anon' } } }), { status: 200 });
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            if (s.includes('sig_ps4_anon')) return new Response(ps4AnonMaster, { status: 200 });
+            if (s.includes('sig=native_coldstart')) return new Response(nativeMaster, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    }, { AuthorizationHeader: undefined });
+
+    const nativeTok = encodeURIComponent(JSON.stringify({ player_type: 'site', platform: 'web', user_id: 777, subscriber: false, hide_ads: false, maximum_resolution: 'QUAD_HD' }));
+    const resp = await w.workerFetch(`https://usher.ttvnw.net/api/v2/channel/hls/cold1440.m3u8?allow_source=true&supported_codecs=av1,h265,h264&token=${nativeTok}&sig=native_coldstart`);
+    const bodyText = await resp.text();
+    assert.equal(gqlCount, 1, 'Without AuthorizationHeader, must skip GQL auth probes and use origUsherUrl directly');
+    assert.deepEqual(bodyText.split('\n').filter(l => l.startsWith('https://')), [
+        'https://edge.example/native_1440p60.m3u8',
+        'https://edge.example/ps4_anon_1080p60.m3u8'
+    ]);
+    assert.equal(w.StreamInfos['cold1440'].proactiveHighResProfile, 'site-native');
+});
+
+test('Error #4000 Fix 30d: Zero overhead on standard 1080p streams and anonymous viewers', async () => {
+    const std1080Master = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="TRANSCODESTACK",VALUE="2025-Transcode-ELT-V1"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000',
+        'https://edge.example/ps4_1080.m3u8'
+    ].join('\n');
+    const enhanced1440Master = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="TRANSCODESTACK",VALUE="Custom:2_Source_Max_1440p60"',
+        '#EXT-X-SESSION-DATA:DATA-ID="CHANNEL-METADATA",VALUE="multitrack_video,multigroup_video"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000',
+        'https://edge.example/ps4_1080.m3u8'
+    ].join('\n');
+
+    // Case 1: Logged-in viewer on standard 1080p channel -> strictly 1 GQL + 1 Usher call
+    let gql1 = 0, usher1 = 0;
+    const w1 = createWorkerFetchSandbox(async (u) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            gql1++;
+            return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: '{}', signature: 'sig1' } } }), { status: 200 });
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            usher1++;
+            return new Response(std1080Master, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    });
+    w1.AuthorizationHeader = 'OAuth user-auth-token';
+    const loggedTok = encodeURIComponent(JSON.stringify({ player_type: 'site', platform: 'web', user_id: 42, subscriber: false, hide_ads: false }));
+    await w1.workerFetch(`https://usher.ttvnw.net/api/v2/channel/hls/stdchan.m3u8?allow_source=true&supported_codecs=av1,h265,h264&token=${loggedTok}&sig=n1`);
+    assert.equal(gql1, 1);
+    assert.equal(usher1, 1);
+
+    // Case 2: Anonymous viewer on 1440p channel -> strictly 1 GQL + 1 Usher call
+    let gql2 = 0, usher2 = 0;
+    const w2 = createWorkerFetchSandbox(async (u) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            gql2++;
+            return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: '{}', signature: 'sig2' } } }), { status: 200 });
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            usher2++;
+            return new Response(enhanced1440Master, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    }, { AuthorizationHeader: undefined });
+    const anonTok = encodeURIComponent(JSON.stringify({ player_type: 'site', platform: 'web', user_id: null, subscriber: false, hide_ads: false, maximum_resolution: 'FULL_HD' }));
+    await w2.workerFetch(`https://usher.ttvnw.net/api/v2/channel/hls/anon1440.m3u8?allow_source=true&supported_codecs=av1,h265,h264&token=${anonTok}&sig=n2`);
+    assert.equal(gql2, 1);
+    assert.equal(usher2, 1);
+});
+
+test('Error #4000 Fix 30e: mergeHighResVariantsIntoMaster preserves Usher v1 #EXT-X-MEDIA atomic 3-line video blocks', () => {
+    const parseAttrs = extractFn(interceptorSource, 'parseAttributes', 'getServerTimeFromM3u8');
+    const helperCode = interceptorSource.slice(
+        interceptorSource.indexOf('function parseMasterVariantBlocks('),
+        interceptorSource.indexOf('async function fetchHighResAuthMaster(')
+    );
+    const ctx = vm.createContext({ Set, Map, URL });
+    vm.runInContext(`${parseAttrs}\n${helperCode}`, ctx);
+
+    const baseV1 = [
+        '#EXTM3U',
+        '#EXT-X-TWITCH-INFO:NODE="edge"',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,VIDEO="1080p60",CODECS="avc1.4D401F,mp4a.40.2"',
+        'https://edge.example/v1_1080.m3u8'
+    ].join('\n');
+    const authV1 = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1440p60",NAME="1440p60",AUTOSELECT=YES,DEFAULT=YES',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,VIDEO="1440p60",CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2"',
+        'https://edge.example/v1_1440.m3u8',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,VIDEO="1080p60",CODECS="avc1.4D401F,mp4a.40.2"',
+        'https://edge.example/v1_auth_1080.m3u8'
+    ].join('\n');
+
+    const res = ctx.mergeHighResVariantsIntoMaster(baseV1, authV1);
+    assert.equal(res.merged, true);
+    assert.equal(res.addedCount, 1);
+    assert.deepEqual(res.playlist.split('\n'), [
+        '#EXTM3U',
+        '#EXT-X-TWITCH-INFO:NODE="edge"',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1440p60",NAME="1440p60",AUTOSELECT=YES,DEFAULT=YES',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,VIDEO="1440p60",CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2"',
+        'https://edge.example/v1_1440.m3u8',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,VIDEO="1080p60",CODECS="avc1.4D401F,mp4a.40.2"',
+        'https://edge.example/v1_1080.m3u8'
+    ]);
+});
+
 
 
 

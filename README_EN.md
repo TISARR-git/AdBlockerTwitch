@@ -14,9 +14,9 @@
 
 ## ✨ Main Features
 
-* 🚫 **Ad Blocking (Zero-Ad)**: Intercepts and blocks Twitch ads seamlessly without quality loss or loading screens (embed token method + segment stripping).
+* 🚫 **Ad Blocking (Zero-Ad)**: Intercepts live HLS streams, hides outstream ads, and blocks ad endpoints (`declarativeNetRequest`) seamlessly without loading screens or quality loss.
 * 🔓 **VOD Unlocker (Sub-Only)**: Bypasses channel restrictions to let you watch subscriber-only replays for free.
-* ⏪ **DVR Player (Live)**: Caches the live stream so you can rewind and fast-forward during a live broadcast. If you're already subscribed to the channel, it won't appear.
+* ⏪ **DVR Player (Live)**: Lets you rewind and fast-forward during a live broadcast using the active VOD via `HLS.js`. If you're already subscribed to the channel, it won't appear.
 * 🌐 **Chromium Compatibility**: Fully compatible with **Google Chrome**, **Brave**, **Microsoft Edge**, **Opera**, and all Chromium-based browsers.
 * 📥 **Auto Updates**: The extension automatically detects new versions on GitHub and prompts you for download.
 * 💬 **Chat Undelete (Anti-Moderation)**: Displays messages deleted by moderation in the Twitch chat.
@@ -37,15 +37,19 @@ Because this extension uses advanced methods to counter the Twitch player, it ca
 
 ## 🖥️ Development & Compilation
 
-If you want to modify the code or compile your own versions:
+If you want to modify the code, run tests, or compile the extension:
 
 1. Clone the repository.
-2. The main source code is at the root (Chrome format).
-3. Run the build script to generate specific versions:
+2. The main source code is at the root (Chrome Manifest V3 format).
+3. Run the unit test suite:
+   ```bash
+   npm test
+   ```
+4. Run the build script to compile the extension:
    ```bash
    node build.js
    ```
-4. The ready-to-use files will be in the `dist/` folder.
+5. The ready-to-use files will be in the `dist/chrome/` folder.
 
 ---
 
@@ -61,14 +65,14 @@ Once the extension is installed, it works silently in the background on all `*.t
 
 ## 🛠️ Technical Details
 
-The extension uses synchronous injections (`document_start`) and hooks into the Twitch player's `WebWorkers` to intercept HLS playlists and remove ad segments before they are played.
+The extension injects `MAIN`-world scripts at `document_start` (`scripts/twitch-interceptor.js` hooking `WebWorkers` and `fetch` for HLS playlists), blocks ad endpoints via `declarativeNetRequest` (`rules/twitch-ads.json`), and hides outstream ad units (`scripts/ad-surfaces.js`).
 
 ---
 
 ## ⚠️ Warnings
 
 * **Twitch Updates**: Twitch occasionally updates its video player to counter ad blockers. If the extension stops working, check for updates on GitHub.
-* The extension has been optimized to minimize CPU usage, but the `DVR` keeps segments in memory cache which may affect very low-performance devices.
+* The extension has been optimized to minimize CPU usage, but `DVR` opens a secondary `HLS.js` stream on the active VOD while rewinding, which may require extra resources on very low-performance devices.
 
 ## 📄 License
 

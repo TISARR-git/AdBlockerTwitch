@@ -1504,6 +1504,181 @@
             return u.href;
         }
 
+        function parseMasterVariantBlocks(masterText) {
+            const lines = String(masterText || '').replaceAll('\r', '').split('\n');
+            const headerLines = [];
+            const variants = [];
+            const trailingLines = [];
+            const mediaByVideoGroup = new Map();
+            let maxHeight = 0;
+            let seenStreamOrMedia = false;
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                if (!line) continue;
+                if (line.startsWith('#EXT-X-MEDIA:')) {
+                    seenStreamOrMedia = true;
+                    const attrs = parseAttributes(line.slice('#EXT-X-MEDIA:'.length));
+                    if (attrs.TYPE === 'VIDEO' && attrs['GROUP-ID']) {
+                        mediaByVideoGroup.set(attrs['GROUP-ID'], line);
+                    } else {
+                        trailingLines.push(line);
+                    }
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-STREAM-INF:')) {
+                    seenStreamOrMedia = true;
+                    const attrs = parseAttributes(line.slice('#EXT-X-STREAM-INF:'.length));
+                    let nextIdx = i + 1;
+                    while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
+                    const urlLine = (nextIdx < lines.length && !lines[nextIdx].startsWith('#')) ? lines[nextIdx].trim() : '';
+                    if (!urlLine) continue;
+                    i = nextIdx;
+
+                    const blockLines = [];
+                    const videoGroup = attrs['VIDEO'];
+                    if (videoGroup && mediaByVideoGroup.has(videoGroup)) {
+                        blockLines.push(mediaByVideoGroup.get(videoGroup));
+                        mediaByVideoGroup.delete(videoGroup);
+                    }
+                    blockLines.push(line, urlLine);
+
+                    const resolution = attrs['RESOLUTION'] || '';
+                    const height = Number(resolution.split('x')[1]) || 0;
+                    if (height > maxHeight) maxHeight = height;
+                    const codecs = attrs['CODECS'] || '';
+                    const stableId = attrs['STABLE-VARIANT-ID'] || attrs['IVS-NAME'] || videoGroup || '';
+                    variants.push({ lines: blockLines, height, resolution, codecs, stableId, url: urlLine });
+                    continue;
+                }
+                if (!seenStreamOrMedia) {
+                    headerLines.push(line);
+                } else {
+                    trailingLines.push(line);
+                }
+            }
+            for (const unusedMedia of mediaByVideoGroup.values()) {
+                trailingLines.push(unusedMedia);
+            }
+            return { headerLines, variants, trailingLines, maxHeight };
+        }
+
+        function shouldFetchHighResMaster(anonMasterText, origUsherUrl, origTok) {
+            if (!anonMasterText) return false;
+            const hasAuth = typeof AuthorizationHeader !== 'undefined' && Boolean(AuthorizationHeader);
+            const isLoggedIn = hasAuth || Boolean(origTok?.user_id);
+            if (!isLoggedIn) return false;
+            if (origTok?.maximum_resolution && /^(?:FULL_HD|HD|SD)$/i.test(origTok.maximum_resolution)) {
+                return false;
+            }
+            try {
+                const parsed = new URL(origUsherUrl, (typeof window !== 'undefined' && window.location) ? window.location.href : 'https://usher.ttvnw.net');
+                const supportedCodecs = parsed.searchParams.get('supported_codecs') || '';
+                if (!/h265|hevc|av1/i.test(supportedCodecs)) return false;
+            } catch {
+                return false;
+            }
+            if (parseMasterVariantBlocks(anonMasterText).maxHeight > 1080) {
+                return false;
+            }
+            return /DATA-ID="TRANSCODESTACK",VALUE="[^"]*(?:1440|2160|4K)/i.test(anonMasterText) ||
+                   /DATA-ID="CHANNEL-METADATA",VALUE="[^"]*multitrack_video/i.test(anonMasterText);
+        }
+
+        function mergeHighResVariantsIntoMaster(baseMasterText, highResMasterText) {
+            const base = parseMasterVariantBlocks(baseMasterText);
+            const high = parseMasterVariantBlocks(highResMasterText);
+            const existingIds = new Set(base.variants.map(v => v.stableId).filter(Boolean));
+            const selected = high.variants.filter(v => v.height > base.maxHeight && (!v.stableId || !existingIds.has(v.stableId)));
+            if (selected.length === 0) {
+                return { merged: false, playlist: baseMasterText, addedCount: 0 };
+            }
+            const playlist = [
+                ...base.headerLines,
+                ...selected.flatMap(v => v.lines),
+                ...base.variants.flatMap(v => v.lines),
+                ...base.trailingLines
+            ].join('\n');
+            return { merged: true, playlist, addedCount: selected.length };
+        }
+
+        async function fetchHighResAuthMaster(origUsherUrl, origTok, cleanCh, fetchOpts, parseAccessToken) {
+            if (fetchOpts?.signal?.aborted) {
+                throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+            }
+            const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+            let parentAbortHandler = null;
+            if (ctrl && fetchOpts?.signal) {
+                parentAbortHandler = () => ctrl.abort();
+                fetchOpts.signal.addEventListener('abort', parentAbortHandler, { once: true });
+            }
+            const timeout = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+            const reqSignal = ctrl ? ctrl.signal : fetchOpts?.signal;
+
+            const probeAuthProfile = async (profile) => {
+                try {
+                    let tokResp = await getAccessToken(cleanCh, profile.playerType, reqSignal, false, profile.platform, false);
+                    let tok = await parseAccessToken(tokResp);
+                    if (!tok && typeof ClientIntegrityHeader !== 'undefined' && ClientIntegrityHeader && !reqSignal?.aborted) {
+                        tokResp = await getAccessToken(cleanCh, profile.playerType, reqSignal, false, profile.platform, true);
+                        tok = await parseAccessToken(tokResp);
+                    }
+                    if (!tok) return null;
+                    try {
+                        const parsedVal = JSON.parse(tok.value);
+                        if (parsedVal?.maximum_resolution && /^(?:FULL_HD|HD|SD)$/i.test(parsedVal.maximum_resolution)) {
+                            return null;
+                        }
+                    } catch {}
+                    const authUrl = buildCleanUsherUrl(origUsherUrl, tok, profile.platform, profile.playerType);
+                    const resp = await realFetch(authUrl, { ...(fetchOpts || {}), ...(reqSignal ? { signal: reqSignal } : {}) });
+                    if (resp && resp.status === 200) {
+                        const text = await resp.text();
+                        if (text && parseMasterVariantBlocks(text).maxHeight > 1080) {
+                            const profileLabel = profile.platform === 'web' ? profile.playerType : `${profile.playerType}-${profile.platform}`;
+                            return { text, url: authUrl, profile: profileLabel };
+                        }
+                    }
+                } catch (err) {
+                    if (fetchOpts?.signal?.aborted) throw err;
+                }
+                return null;
+            };
+
+            try {
+                if (typeof AuthorizationHeader !== 'undefined' && AuthorizationHeader) {
+                    const results = await Promise.allSettled([
+                        probeAuthProfile({ playerType: 'site', platform: 'ps4' }),
+                        probeAuthProfile({ playerType: 'popout', platform: 'web' })
+                    ]);
+                    if (fetchOpts?.signal?.aborted) {
+                        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+                    }
+                    if (results[0].status === 'fulfilled' && results[0].value) return results[0].value;
+                    if (results[1].status === 'fulfilled' && results[1].value) return results[1].value;
+                }
+                if (origTok?.user_id && !reqSignal?.aborted) {
+                    try {
+                        const nativeResp = await realFetch(origUsherUrl, { ...(fetchOpts || {}), ...(reqSignal ? { signal: reqSignal } : {}) });
+                        if (nativeResp && nativeResp.status === 200) {
+                            const nativeText = await nativeResp.text();
+                            if (nativeText && parseMasterVariantBlocks(nativeText).maxHeight > 1080) {
+                                return { text: nativeText, url: origUsherUrl, profile: 'site-native' };
+                            }
+                        }
+                    } catch (err) {
+                        if (fetchOpts?.signal?.aborted) throw err;
+                    }
+                }
+                return null;
+            } finally {
+                if (timeout !== null) clearTimeout(timeout);
+                if (fetchOpts?.signal && parentAbortHandler) {
+                    try { fetchOpts.signal.removeEventListener('abort', parentAbortHandler); } catch {}
+                }
+            }
+        }
+
         async function fetchProactiveCleanUsher(origUsherUrl, cleanCh, fetchOpts) {
             if (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) return null;
             if (typeof getAccessToken !== 'function' || !cleanCh) return null;
@@ -1557,9 +1732,25 @@
                     const cleanUrl = buildCleanUsherUrl(origUsherUrl, tok, profile.platform, profile.playerType);
                     const resp = await realFetch(cleanUrl, { ...(fetchOpts || {}), ...(reqSignal ? { signal: reqSignal } : {}) });
                     if (resp && resp.status === 200) {
-                        const text = await resp.text();
+                        let text = await resp.text();
                         if (text && text.includes('#EXT-X-STREAM-INF')) {
                             const profileLabel = (profile.platform === 'web' ? profile.playerType : `${profile.playerType}-${profile.platform}`) + '-anonymous';
+                            let finalRecoveredUrl = cleanUrl;
+                            let highResProfile = null;
+                            if (shouldFetchHighResMaster(text, origUsherUrl, origTok)) {
+                                const highRes = await fetchHighResAuthMaster(origUsherUrl, origTok, cleanCh, fetchOpts, parseAccessToken);
+                                if (highRes?.text) {
+                                    const merged = mergeHighResVariantsIntoMaster(text, highRes.text);
+                                    if (merged.merged) {
+                                        text = merged.playlist;
+                                        finalRecoveredUrl = highRes.url || cleanUrl;
+                                        highResProfile = highRes.profile || null;
+                                        if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+                                            self.postMessage({ key: 'AdBlockDiagnostic', event: 'proactive-highres-merged', channel: cleanCh, profile: highResProfile });
+                                        }
+                                    }
+                                }
+                            }
                             if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
                                 self.postMessage({ key: 'AdBlockDiagnostic', event: 'proactive-clean-usher', channel: cleanCh });
                             }
@@ -1570,8 +1761,9 @@
                                     headers: cleanResponseHeaders(resp.headers, 'application/vnd.apple.mpegurl')
                                 }),
                                 isRecovered: false,
-                                recoveredUrl: cleanUrl,
-                                proactiveProfile: profileLabel
+                                recoveredUrl: finalRecoveredUrl,
+                                proactiveProfile: profileLabel,
+                                proactiveHighResProfile: highResProfile
                             };
                         }
                     }
@@ -1879,7 +2071,7 @@
                     };
                 };
 
-                return fetchUsherWithFallback(url, options).then(async function ({ response, isRecovered, isCachedMaster, recoveredUrl, proactiveProfile }) {
+                return fetchUsherWithFallback(url, options).then(async function ({ response, isRecovered, isCachedMaster, recoveredUrl, proactiveProfile, proactiveHighResProfile }) {
                     if (response && response.status == 200) {
                         const encodingsM3u8 = await response.text();
                         const existingStreamInfo = channelName ? StreamInfos[channelName] : null;
@@ -1897,6 +2089,7 @@
                                 existingStreamInfo.IsStrippingAdSegments = false;
                                 existingStreamInfo.allBackupsAdvertisingUntil = 0;
                                 existingStreamInfo.proactiveProfile = null;
+                                existingStreamInfo.proactiveHighResProfile = null;
                                 if (existingStreamInfo.variantStates) existingStreamInfo.variantStates.clear();
                                 delete existingStreamInfo._lastMapVariantKey;
                                 delete existingStreamInfo._lastNativeMapVariantKey;
@@ -1945,7 +2138,8 @@
                                     hasStartedLive: false,
                                     prerollOnlyPollCount: 0,
                                     isBaseToken: isBaseToken,
-                                    proactiveProfile: proactiveProfile || null
+                                    proactiveProfile: proactiveProfile || null,
+                                    proactiveHighResProfile: proactiveHighResProfile || null
                                 };
                                 parseMasterPlaylistVariants(encodingsM3u8, recoveredUrl || urlStr, streamInfo);
                             } else {
@@ -1954,8 +2148,10 @@
                                 streamInfo.ResolutionList = [];
                                 if (proactiveProfile) {
                                     streamInfo.proactiveProfile = proactiveProfile;
+                                    streamInfo.proactiveHighResProfile = proactiveHighResProfile || null;
                                 } else if (isNewStreamSession) {
                                     streamInfo.proactiveProfile = null;
+                                    streamInfo.proactiveHighResProfile = null;
                                 }
                                 parseMasterPlaylistVariants(encodingsM3u8, recoveredUrl || urlStr, streamInfo);
                             }
@@ -3565,18 +3761,21 @@
                     ? { playerType: entry, platform: 'web' }
                     : { playerType: entry?.playerType || 'popout', platform: entry?.platform || 'web' }
             ));
-            if (streamInfo.proactiveProfile && candidateTypes.length > 1) {
-                const activeIdx = candidateTypes.findIndex(c => {
-                    const lbl = (c.platform === 'web' ? c.playerType : `${c.playerType}-${c.platform}`) + '-anonymous';
-                    return lbl === streamInfo.proactiveProfile;
-                });
-                if (activeIdx !== -1 && activeIdx < candidateTypes.length - 1) {
-                    const [activeCandidate] = candidateTypes.splice(activeIdx, 1);
-                    candidateTypes.push(activeCandidate);
-                }
-            }
             const requestedHeight = Number((resolution.Resolution || '').split('x')[1]) || 0;
             const preferAuthenticatedFirst = (requestedHeight > 1080 || requestedCodecFamily === 'hevc' || requestedCodecFamily === 'av1') && typeof AuthorizationHeader !== 'undefined' && Boolean(AuthorizationHeader);
+            if (candidateTypes.length > 1) {
+                const targetProfile = preferAuthenticatedFirst ? streamInfo.proactiveHighResProfile : streamInfo.proactiveProfile;
+                if (targetProfile) {
+                    const activeIdx = candidateTypes.findIndex(c => {
+                        const baseLbl = c.platform === 'web' ? c.playerType : `${c.playerType}-${c.platform}`;
+                        return preferAuthenticatedFirst ? baseLbl === targetProfile : `${baseLbl}-anonymous` === targetProfile;
+                    });
+                    if (activeIdx !== -1 && activeIdx < candidateTypes.length - 1) {
+                        const [activeCandidate] = candidateTypes.splice(activeIdx, 1);
+                        candidateTypes.push(activeCandidate);
+                    }
+                }
+            }
             const profiles = preferAuthenticatedFirst
                 ? [
                     ...candidateTypes.map(entry => ({...entry, anonymous: false})),
