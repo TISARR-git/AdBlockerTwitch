@@ -106,3 +106,35 @@ test('DVR handles SecurityError when localStorage is blocked in sandboxed iframe
     });
     assert.equal(ctx.window.__twitchDvrUiLoaded, true);
 });
+
+test('release workflow automatically builds and releases from manifest version on main pushes', () => {
+    const manifest = JSON.parse(read('manifest.json'));
+    const pkg = JSON.parse(read('package.json'));
+    const versionPattern = /^\d+\.\d+\.\d+(\.\d+)?$/;
+
+    assert.match(String(manifest.version || ''), versionPattern);
+    assert.match(String(pkg.version || ''), versionPattern);
+    assert.equal(manifest.version, pkg.version);
+
+    const workflow = read('.github/workflows/release.yml');
+    const triggerMatch = workflow.match(/^on:\r?\n([\s\S]*?)^\S/m);
+    assert.ok(triggerMatch, 'Expected top-level "on:" block in release.yml');
+    assert.match(triggerMatch[1], /^\s+branches:\r?\n\s+-\s+main\b/m);
+    assert.equal(/^\s+tags:/m.test(triggerMatch[1]), false);
+
+    assert.match(workflow, /^concurrency:\r?\n[\s\S]*?^\s+cancel-in-progress:\s*false\b/m);
+    assert.match(workflow, /^\s+run:\s*npm test\b/m);
+
+    const heredocMatch = workflow.match(/^([ \t]*)node <<'EOF'\r?\n([\s\S]*?)\r?\n\1EOF\r?$/m);
+    assert.ok(heredocMatch, 'Expected indented node heredoc in release_check step');
+    assert.doesNotThrow(() => new Function(heredocMatch[2]));
+
+    const gateMatches = workflow.match(/if:\s*steps\.release_check\.outputs\.should_release == 'true'/g) || [];
+    assert.equal(gateMatches.length, 3);
+
+    assert.match(workflow, /uses:\s*softprops\/action-gh-release@v2/);
+    assert.match(workflow, /tag_name:\s*\$\{\{\s*steps\.release_check\.outputs\.tag\s*\}\}/);
+    assert.match(workflow, /name:\s*\$\{\{\s*steps\.release_check\.outputs\.tag\s*\}\}/);
+    assert.match(workflow, /target_commitish:\s*\$\{\{\s*github\.sha\s*\}\}/);
+    assert.match(workflow, /dist\/TwitchAdBlocker-Chrome\.zip/);
+});

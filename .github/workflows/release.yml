@@ -2,14 +2,18 @@ name: Build and Release Extension
 
 on:
   push:
-    tags:
-      - 'v*' # Runs only when pushing a tag starting with 'v' (e.g. v1.0.0)
+    branches:
+      - main
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Required to create a release
+      contents: write # Required to create tag and GitHub Release
 
     steps:
       - name: Checkout code
@@ -23,17 +27,62 @@ jobs:
       - name: Test extension
         run: npm test
 
+      - name: Check version and release tag
+        id: release_check
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+
+          const manifest = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const version = String(manifest.version || '').trim();
+          const pkgVersion = String(pkg.version || '').trim();
+
+          if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(version)) {
+            console.error(`Invalid manifest.json version: "${version}"`);
+            process.exit(1);
+          }
+
+          if (pkgVersion && version !== pkgVersion) {
+            console.log(`::warning::package.json version (${pkgVersion}) differs from manifest.json version (${version})`);
+          }
+
+          const tag = `v${version}`;
+          const existingTag = execFileSync('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], {
+            encoding: 'utf8'
+          }).trim();
+          const shouldRelease = existingTag.length === 0;
+
+          if (shouldRelease) {
+            console.log(`Tag ${tag} does not exist yet — building and publishing release.`);
+          } else {
+            console.log(`Tag ${tag} already exists on origin — skipping release.`);
+          }
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `version=${version}\ntag=${tag}\nshould_release=${shouldRelease}\n`
+          );
+          EOF
+
       - name: Build extension
+        if: steps.release_check.outputs.should_release == 'true'
         run: node build.js
 
       - name: Zip Chrome version
+        if: steps.release_check.outputs.should_release == 'true'
         run: |
           cd dist/chrome
           zip -r ../TwitchAdBlocker-Chrome.zip .
 
       - name: Create Release
+        if: steps.release_check.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.release_check.outputs.tag }}
+          name: ${{ steps.release_check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             dist/TwitchAdBlocker-Chrome.zip
           generate_release_notes: true
