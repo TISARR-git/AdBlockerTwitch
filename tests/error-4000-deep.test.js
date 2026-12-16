@@ -1603,10 +1603,50 @@ test('Error #4000 Fix 26: Expired Client-Integrity anonymous GQL retry and cold-
     const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=30.000,CODECS="avc1.640028,mp4a.40.2"\nhttps://edge.example/clean_1080.m3u8';
     const clean = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,live\nhttps://edge.example/live.ts';
     const res = await ctx.fetchBackupPlaylist(stream, 'https://edge.example/main.m3u8', async (u) => new Response(String(u).includes('usher.') ? master : clean, { status: 200 }));
-    assert.equal(gqlWithIntegrity, 1);
+    assert.equal(gqlWithIntegrity, 0, 'Anonymous backup probe must omit Client-Integrity first to avoid wasting a roundtrip on stale integrity');
     assert.equal(gqlWithoutIntegrity, 1);
     assert.equal(res?.playerType, 'popout-anonymous');
     assert.ok(res?.playlist.includes('live.ts'));
+
+    // Part A2: When omit-integrity anonymous GQL is rejected, fallback retries WITH Client-Integrity
+    let fbWithoutIntegrity = 0;
+    let fbWithIntegrity = 0;
+    const ctxFb = vm.createContext({
+        URL,
+        Response,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        Date,
+        ClientID: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+        ClientIntegrityHeader: 'valid-integrity-token',
+        AuthorizationHeader: undefined,
+        BackupPlayerTypes: ['popout'],
+        BackupSearchDurationMs: 2500,
+        console: { warn() {} },
+        realFetch: async (u, opts) => {
+            if (String(u).includes('gql.twitch.tv/gql')) {
+                if (!opts?.headers?.['Client-Integrity']) {
+                    fbWithoutIntegrity++;
+                    return new Response(JSON.stringify({ errors: [{ message: 'integrity required' }], data: { streamPlaybackAccessToken: null } }), { status: 200 });
+                }
+                fbWithIntegrity++;
+                return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'clean_with_integ', signature: 'sig_with_integ' } } }), { status: 200 });
+            }
+            return new Response('404', { status: 404 });
+        }
+    });
+    vm.runInContext(code, ctxFb);
+    const streamFb = {
+        ChannelName: 'travelerschosenteam',
+        UsherUrl: 'https://usher.ttvnw.net/api/v2/channel/hls/travelerschosenteam.m3u8',
+        Urls: { 'https://edge.example/main.m3u8': { Resolution: '1920x1080', FrameRate: '30.000', Codecs: 'avc1.640028,mp4a.40.2' } }
+    };
+    const resFb = await ctxFb.fetchBackupPlaylist(streamFb, 'https://edge.example/main.m3u8', async (u) => new Response(String(u).includes('usher.') ? master : clean, { status: 200 }));
+    assert.equal(fbWithoutIntegrity, 1, 'Anonymous backup must try omitIntegrity first');
+    assert.equal(fbWithIntegrity, 1, 'Anonymous backup must fall back to Client-Integrity when omitIntegrity fails');
+    assert.equal(resFb?.playerType, 'popout-anonymous');
+    assert.ok(resFb?.playlist.includes('live.ts'));
 
     // Part B: Cold-start healLivePlaybackGap resumes paused video at 1.8s buffer without waiting for 3.0s
     const fnHeal = interceptorSource.slice(interceptorSource.indexOf('let lastLiveGapHealTime = 0;'), interceptorSource.indexOf('function hookFetch('));
@@ -2070,6 +2110,102 @@ test('Error #4000 Fix 30e: mergeHighResVariantsIntoMaster preserves Usher v1 #EX
         '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,VIDEO="1080p60",CODECS="avc1.4D401F,mp4a.40.2"',
         'https://edge.example/v1_1080.m3u8'
     ]);
+});
+
+test('Hardening Fix 3: Expanded backup per-request timeout (2000ms) and authenticated stale-integrity retry avoid premature AbortErrors', async () => {
+    const bStart = interceptorSource.indexOf('async function fetchBackupPlaylist(');
+    const bEnd = interceptorSource.indexOf('async function gqlRequest(', bStart);
+    const pStart = interceptorSource.indexOf('function parseAttributes(');
+    const pEnd = interceptorSource.indexOf('function getServerTimeFromM3u8(', pStart);
+    const gStart = interceptorSource.indexOf('async function gqlRequest(');
+    const gEnd = interceptorSource.indexOf('function postTwitchWorkerMessage(', gStart);
+    const code = interceptorSource.slice(pStart, pEnd) + '\n' + interceptorSource.slice(bStart, bEnd) + '\n' + interceptorSource.slice(gStart, gEnd);
+
+    // Part A: With BackupSearchDurationMs=3600, perRequestTimeout must be 2000ms (not 1200ms)
+    const timeoutDelays = [];
+    const authIntegrityLog = [];
+    const ctx = vm.createContext({
+        URL,
+        Response,
+        AbortController,
+        setTimeout: (fn, delay) => {
+            timeoutDelays.push(delay);
+            return setTimeout(fn, delay);
+        },
+        clearTimeout,
+        Date,
+        ClientID: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+        ClientIntegrityHeader: 'stale-auth-integrity',
+        AuthorizationHeader: 'OAuth logged-in-user',
+        BackupPlayerTypes: ['popout'],
+        BackupSearchDurationMs: 3600,
+        console: { warn() {} },
+        realFetch: async (u, opts) => {
+            if (String(u).includes('gql.twitch.tv/gql')) {
+                const hasIntegrity = Boolean(opts?.headers?.['Client-Integrity']);
+                authIntegrityLog.push(hasIntegrity);
+                if (hasIntegrity) {
+                    return new Response(JSON.stringify({ errors: [{ message: 'failed integrity check' }], data: { streamPlaybackAccessToken: null } }), { status: 200 });
+                }
+                return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'hevc_auth_ok', signature: 'sig_ok' } } }), { status: 200 });
+            }
+            return new Response('404', { status: 404 });
+        }
+    });
+    vm.runInContext(code, ctx);
+
+    const hevcMaster = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,FRAME-RATE=60,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2"\nhttps://edge.example/hevc_1440.m3u8';
+    const cleanHevc = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,live\nhttps://edge.example/hevc_seg.mp4';
+    const stream = {
+        ChannelName: 'mistermv',
+        UsherUrl: 'https://usher.ttvnw.net/api/v2/channel/hls/mistermv.m3u8',
+        Urls: { 'https://edge.example/main.m3u8': { Resolution: '2560x1440', FrameRate: '60', Codecs: 'hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2' } }
+    };
+    const res = await ctx.fetchBackupPlaylist(stream, 'https://edge.example/main.m3u8', async (u) => {
+        return new Response(String(u).includes('usher.') ? hevcMaster : cleanHevc, { status: 200 });
+    });
+    assert.equal(timeoutDelays[0], 2000, 'perRequestTimeout must be 2000ms under production BackupSearchDurationMs=3600');
+    assert.deepEqual(authIntegrityLog, [true, false], 'Authenticated 1440p HEVC probe must send integrity first and retry without it on stale failure');
+    assert.equal(res?.playerType, 'popout');
+    assert.ok(res?.playlist.includes('hevc_seg.mp4'));
+
+    // Part B: Verify declareOptions sets BackupSearchDurationMs = 3600
+    const declStart = interceptorSource.indexOf('function declareOptions(scope)');
+    const declEnd = interceptorSource.indexOf('    let GQLDeviceID = null;');
+    const declCtx = vm.createContext({});
+    vm.runInContext(interceptorSource.slice(declStart, declEnd), declCtx);
+    const scope = {};
+    declCtx.declareOptions(scope);
+    assert.equal(scope.BackupSearchDurationMs, 3600);
+
+    // Part C: Late waves must not launch when <350ms remain in a production 3600ms search budget
+    let fakeTime = 10000;
+    let waveProbes = 0;
+    const budgetCtx = vm.createContext({
+        URL, Response, AbortController, setTimeout, clearTimeout,
+        Date: { now: () => fakeTime },
+        ClientID: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+        ClientIntegrityHeader: null,
+        AuthorizationHeader: undefined,
+        BackupPlayerTypes: ['popout', 'frontpage', 'embed', 'thunderdome', 'channel_home_live'],
+        BackupSearchDurationMs: 3600,
+        console: { warn() {} },
+        realFetch: async () => {
+            waveProbes++;
+            // Simulate primary probe burning 3350ms -> only 250ms left (< 350ms minWaveBudgetMs)
+            fakeTime += 3350;
+            return new Response(JSON.stringify({ data: { streamPlaybackAccessToken: null } }), { status: 200 });
+        }
+    });
+    vm.runInContext(code, budgetCtx);
+    const budgetStream = {
+        ChannelName: 'lirik',
+        UsherUrl: 'https://usher.ttvnw.net/api/v2/channel/hls/lirik.m3u8',
+        Urls: { 'https://edge.example/main.m3u8': { Resolution: '1920x1080', FrameRate: '60', Codecs: 'avc1.64002A,mp4a.40.2' } }
+    };
+    const budgetRes = await budgetCtx.fetchBackupPlaylist(budgetStream, 'https://edge.example/main.m3u8', async () => new Response('404', { status: 404 }));
+    assert.equal(budgetRes, null);
+    assert.equal(waveProbes, 1, 'Must skip doomed late parallel waves when <350ms remain in 3600ms budget');
 });
 
 

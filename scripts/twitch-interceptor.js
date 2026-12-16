@@ -389,7 +389,7 @@
         scope.SegmentChannelByUrl = new Map();
         scope.ActiveWorkerChannel = '';
         scope.AllSegmentsAreAdSegments = false;
-        scope.BackupSearchDurationMs = 2500;
+        scope.BackupSearchDurationMs = 3600;
     }
 
     let GQLDeviceID = null;
@@ -446,7 +446,7 @@
     let SegmentChannelByUrl = new Map();
     let ActiveWorkerChannel = '';
     let AllSegmentsAreAdSegments = false;
-    let BackupSearchDurationMs = 2500;
+    let BackupSearchDurationMs = 3600;
 
     function getHeaderValue(headers, key) {
         if (!headers) return null;
@@ -513,7 +513,11 @@
     }
 
     let isActivelyStrippingAds = false;
+    let adStrippingChannel = '';
     let lastAdStrippingEndedTime = 0;
+    let isServingNeutralMedia = false;
+    let lastNeutralMediaEndedTime = 0;
+    let neutralMediaChannel = '';
     const twitchWorkers = new Set();
     let playerForMonitoringBuffering = null;
     const playerBufferState = {
@@ -711,7 +715,7 @@
                     declareOptions(self);
                     ClientID = ${JSON.stringify(typeof ClientID !== 'undefined' ? ClientID : 'kimne78kx3ncx6brgo4mv6wki5h1ko')};
                     BackupPlayerTypes = ${JSON.stringify(typeof BackupPlayerTypes !== 'undefined' ? BackupPlayerTypes : ['embed', 'popout', 'frontpage', 'thunderdome'])};
-                    BackupSearchDurationMs = ${JSON.stringify(typeof BackupSearchDurationMs !== 'undefined' ? BackupSearchDurationMs : 2500)};
+                    BackupSearchDurationMs = ${JSON.stringify(typeof BackupSearchDurationMs !== 'undefined' ? BackupSearchDurationMs : 3600)};
                     AdBlockEnabled = ${JSON.stringify(typeof AdBlockEnabled !== 'undefined' ? AdBlockEnabled : true)};
                     VodUnlockEnabled = ${JSON.stringify(typeof VodUnlockEnabled !== 'undefined' ? VodUnlockEnabled : true)};
                     GQLDeviceID = ${JSON.stringify(typeof GQLDeviceID !== 'undefined' ? GQLDeviceID : null)};
@@ -746,9 +750,20 @@
                                 if (typeof e.data.value.vodUnlockEnabled !== 'undefined') VodUnlockEnabled = e.data.value.vodUnlockEnabled !== false;
                             }
                         } else if (e.data.key == 'TriggeredPlayerReload') {
-                            HasTriggeredPlayerReload = true;
-                            if (typeof self._resetChannelMediaCaches === 'function') {
-                                self._resetChannelMediaCaches(typeof ActiveWorkerChannel !== 'undefined' ? ActiveWorkerChannel : '');
+                            const isNewPlayerInstance = Boolean(e.data.value && e.data.value.isNewMediaPlayerInstance === true);
+                            if (isNewPlayerInstance) {
+                                HasTriggeredPlayerReload = true;
+                                if (typeof self._resetChannelMediaCaches === 'function') {
+                                    self._resetChannelMediaCaches(typeof ActiveWorkerChannel !== 'undefined' ? ActiveWorkerChannel : '');
+                                }
+                            } else {
+                                const ch = typeof ActiveWorkerChannel !== 'undefined' ? ActiveWorkerChannel : '';
+                                const si = ch && typeof StreamInfos !== 'undefined' ? StreamInfos[ch] : null;
+                                if (si) {
+                                    si.allBackupsAdvertisingUntil = 0;
+                                    si.backupRetryAfter = 0;
+                                    if (si.backupRetryAfterByRendition) si.backupRetryAfterByRendition.clear();
+                                }
                             }
                         } else if (e.data.key == 'WorkerFetchResponse') {
                             const resolver = pendingFetchRequests.get(e.data.id);
@@ -821,10 +836,54 @@
                     } else if (e.data.key == 'UpdateAdBlockBanner') {
                         if (typeof e.data.isStrippingAdSegments !== 'undefined') {
                             const nextStripping = Boolean(e.data.isStrippingAdSegments);
-                            if (isActivelyStrippingAds && !nextStripping && typeof lastAdStrippingEndedTime !== 'undefined') {
+                            const bannerChannel = e.data.channel ? String(e.data.channel).toLowerCase() : '';
+                            const prevAdChannel = (typeof adStrippingChannel !== 'undefined') ? adStrippingChannel : '';
+                            const sameChannel = !bannerChannel || !prevAdChannel || bannerChannel === prevAdChannel;
+                            const startedStripping = nextStripping && (!isActivelyStrippingAds || (bannerChannel && prevAdChannel !== bannerChannel));
+                            const endedStripping = isActivelyStrippingAds && !nextStripping && sameChannel;
+                            if (startedStripping && typeof resetPostAdContiguousHealState === 'function') {
+                                resetPostAdContiguousHealState();
+                            }
+                            if (endedStripping && typeof lastAdStrippingEndedTime !== 'undefined') {
                                 lastAdStrippingEndedTime = Date.now();
                             }
                             isActivelyStrippingAds = nextStripping;
+                            if (typeof adStrippingChannel !== 'undefined') {
+                                if (bannerChannel) {
+                                    adStrippingChannel = bannerChannel;
+                                } else if (!nextStripping) {
+                                    adStrippingChannel = '';
+                                }
+                            }
+                            if (endedStripping && typeof healLivePlaybackGap === 'function' &&
+                                typeof playerForMonitoringBuffering !== 'undefined' &&
+                                playerForMonitoringBuffering?.player?.core && playerForMonitoringBuffering?.state) {
+                                try { healLivePlaybackGap(playerForMonitoringBuffering.player, playerForMonitoringBuffering.state, false); } catch {}
+                            }
+                        }
+                    } else if (e.data.key == 'NeutralMediaState') {
+                        const nextActive = Boolean(e.data.active);
+                        const nextChannel = e.data.channel ? String(e.data.channel).toLowerCase() : '';
+                        const prevNeutralChannel = (typeof neutralMediaChannel !== 'undefined') ? neutralMediaChannel : '';
+                        const prevServingNeutral = (typeof isServingNeutralMedia !== 'undefined') && Boolean(isServingNeutralMedia);
+                        const sameChannel = !nextChannel || !prevNeutralChannel || nextChannel === prevNeutralChannel;
+                        const startedNeutral = nextActive && Boolean(nextChannel) && (!prevServingNeutral || prevNeutralChannel !== nextChannel);
+                        const endedNeutral = prevServingNeutral && !nextActive && sameChannel;
+                        if (startedNeutral && typeof resetPostAdContiguousHealState === 'function') {
+                            resetPostAdContiguousHealState();
+                        }
+                        if (endedNeutral && typeof lastNeutralMediaEndedTime !== 'undefined') {
+                            lastNeutralMediaEndedTime = Date.now();
+                        }
+                        if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = nextActive;
+                        if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = nextChannel;
+                        if (startedNeutral && typeof adRecovery !== 'undefined' && typeof adRecovery.noteGap === 'function') {
+                            adRecovery.noteGap(nextChannel);
+                        }
+                        if (endedNeutral && typeof healLivePlaybackGap === 'function' &&
+                            typeof playerForMonitoringBuffering !== 'undefined' &&
+                            playerForMonitoringBuffering?.player?.core && playerForMonitoringBuffering?.state) {
+                            try { healLivePlaybackGap(playerForMonitoringBuffering.player, playerForMonitoringBuffering.state, false); } catch {}
                         }
                     } else if (e.data.key == 'PauseResumePlayer') {
                         // Option B: completely suppress destructive pause/resume reloading on live transition to eliminate 0.5s freeze
@@ -842,6 +901,15 @@
             }
             terminate() {
                 twitchWorkers.delete(this);
+                if (twitchWorkers.size === 0) {
+                    if (typeof isActivelyStrippingAds !== 'undefined') isActivelyStrippingAds = false;
+                    if (typeof adStrippingChannel !== 'undefined') adStrippingChannel = '';
+                    if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                    if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = false;
+                    if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                    if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = '';
+                    if (typeof resetPostAdContiguousHealState === 'function') resetPostAdContiguousHealState();
+                }
                 return super.terminate();
             }
         };
@@ -1059,8 +1127,151 @@
         let neutralFmp4RepeatCounter = 0;
         const fmp4RepeatCounterByKey = Object.create(null);
         const neutralFmp4RepeatCounterByKey = Object.create(null);
+        const sourceBufferUsesNeutralInitByKey = Object.create(null);
+        const hasServedRealInitByKey = Object.create(null);
+        const neutralInitSeqByChannel = Object.create(null);
+        let lastNotifiedNeutralMediaState = null;
+        let lastNotifiedNeutralMediaChannel = '';
         let neutralTsRepeatCounter = 0;
         let activeWorkerChannel = '';
+
+        function concatUint8Arrays(first, second) {
+            const out = new Uint8Array(first.byteLength + second.byteLength);
+            out.set(first, 0);
+            out.set(second, first.byteLength);
+            return out;
+        }
+
+        function getProfileAliasKeys(chName, profileKey) {
+            const prefix = `${chName || ''}|`;
+            const normProfile = profileKey || 'default';
+            const primary = `${prefix}${normProfile}`;
+            if (normProfile === 'avc_aac') return [primary, `${prefix}default`];
+            if (normProfile === 'default') return [primary, `${prefix}avc_aac`];
+            return [primary];
+        }
+
+        function resolveEffectiveProfile(chName, segCodecs) {
+            const direct = selectNeutralMp4Profile(segCodecs);
+            if (direct !== 'default') return direct;
+            if (chName) {
+                const chanInit = lastValidInitSegmentByChannel[chName];
+                if (chanInit && chanInit.codecProfile && chanInit.codecProfile !== 'default') {
+                    return chanInit.codecProfile;
+                }
+                const chanMedia = lastValidMediaSegmentByChannel[chName];
+                if (chanMedia && !chanMedia.isTs && chanMedia.codecProfile && chanMedia.codecProfile !== 'default') {
+                    return chanMedia.codecProfile;
+                }
+            }
+            const prefix = `${chName || ''}|`;
+            for (const key of Object.keys(sourceBufferUsesNeutralInitByKey)) {
+                if (key.startsWith(prefix) && sourceBufferUsesNeutralInitByKey[key]) {
+                    const prof = key.slice(prefix.length);
+                    if (prof && prof !== 'default') return prof;
+                }
+            }
+            return 'default';
+        }
+
+        function getChannelNeutralInitSeq(chName) {
+            return neutralInitSeqByChannel[chName || ''] || 0;
+        }
+
+        function markNeutralInitServed(chName, profileKey) {
+            const key = `${chName || ''}|${profileKey || 'default'}`;
+            sourceBufferUsesNeutralInitByKey[key] = true;
+            const chKey = chName || '';
+            neutralInitSeqByChannel[chKey] = (neutralInitSeqByChannel[chKey] || 0) + 1;
+        }
+
+        function isNeutralInitActive(chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                if (sourceBufferUsesNeutralInitByKey[keys[i]]) return true;
+            }
+            return false;
+        }
+
+        function hasRealInitForProfile(chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                if (hasServedRealInitByKey[keys[i]]) return true;
+            }
+            if (profileKey && profileKey !== 'default' && hasServedRealInitByKey[`${chName || ''}|default`]) {
+                return true;
+            }
+            return false;
+        }
+
+        function markRealInitServed(chName, profileKey, expectedSeq) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            hasServedRealInitByKey[keys[0]] = true;
+            if (typeof expectedSeq !== 'number' || getChannelNeutralInitSeq(chName) === expectedSeq) {
+                for (let i = 0; i < keys.length; i++) {
+                    delete sourceBufferUsesNeutralInitByKey[keys[i]];
+                }
+                if (profileKey && profileKey !== 'default') {
+                    delete sourceBufferUsesNeutralInitByKey[`${chName || ''}|default`];
+                }
+            }
+        }
+
+        function getCachedInitForProfile(chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                if (lastValidInitSegmentByKey[keys[i]]) return lastValidInitSegmentByKey[keys[i]];
+            }
+            const chanInit = chName ? lastValidInitSegmentByChannel[chName] : null;
+            if (chanInit && isProfileCompatible(chanInit, profileKey)) {
+                return chanInit;
+            }
+            return (isProfileCompatible(lastValidInitSegment, profileKey) && isSameChannel(lastValidInitSegment, chName))
+                ? lastValidInitSegment
+                : null;
+        }
+
+        function notifyNeutralMediaState(active, chName) {
+            const nextActive = Boolean(active);
+            const nextChannel = chName ? String(chName).toLowerCase() : '';
+            if (lastNotifiedNeutralMediaState === nextActive && lastNotifiedNeutralMediaChannel === nextChannel) return;
+            lastNotifiedNeutralMediaState = nextActive;
+            lastNotifiedNeutralMediaChannel = nextChannel;
+            if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+                try {
+                    self.postMessage({ key: 'NeutralMediaState', active: nextActive, channel: nextChannel });
+                } catch (e) {}
+            }
+        }
+
+        function cacheLiveInitEntry(buf, contentType, urlStr, urlWithoutQuery, chName, expectedProfile, expectedSeq) {
+            const u8 = new Uint8Array(buf);
+            const detectedProfile = detectInitBoxCodecProfile(u8);
+            const effProfile = detectedProfile !== 'default' ? detectedProfile : expectedProfile;
+            const entry = { buffer: buf, contentType, url: urlStr, urlWithoutQuery, channelName: chName, codecProfile: effProfile };
+            lastValidInitSegment = entry;
+            if (chName) lastValidInitSegmentByChannel[chName] = entry;
+            lastValidInitSegmentByKey[`${chName || ''}|${effProfile}`] = entry;
+            markRealInitServed(chName, effProfile, expectedSeq);
+            if (effProfile !== expectedProfile) {
+                markRealInitServed(chName, expectedProfile, expectedSeq);
+            }
+            return entry;
+        }
+
+        function cacheLiveMediaEntry(buf, contentType, urlStr, chName, profileKey) {
+            const cacheKey = `${chName || ''}|${profileKey || 'default'}`;
+            const entry = { buffer: buf, contentType, isTs: false, url: urlStr, channelName: chName, codecProfile: profileKey || 'default' };
+            lastValidMediaSegment = entry;
+            if (chName) lastValidMediaSegmentByChannel[chName] = entry;
+            lastValidMediaSegmentByKey[cacheKey] = entry;
+            fmp4RepeatCounter = 0;
+            neutralFmp4RepeatCounter = 0;
+            fmp4RepeatCounterByKey[cacheKey] = 0;
+            neutralFmp4RepeatCounterByKey[cacheKey] = 0;
+            notifyNeutralMediaState(false, chName);
+            return entry;
+        }
 
         function isSameChannel(seg, ch) {
             return Boolean(seg && (!seg.channelName || !ch || seg.channelName === ch));
@@ -1080,6 +1291,13 @@
             for (const key of Object.keys(neutralFmp4RepeatCounterByKey)) {
                 if (key.startsWith(prefix)) delete neutralFmp4RepeatCounterByKey[key];
             }
+            for (const key of Object.keys(sourceBufferUsesNeutralInitByKey)) {
+                if (key.startsWith(prefix)) delete sourceBufferUsesNeutralInitByKey[key];
+            }
+            for (const key of Object.keys(hasServedRealInitByKey)) {
+                if (key.startsWith(prefix)) delete hasServedRealInitByKey[key];
+            }
+            delete neutralInitSeqByChannel[chName || ''];
             if (chName) {
                 delete lastValidInitSegmentByChannel[chName];
                 delete lastValidMediaSegmentByChannel[chName];
@@ -1089,6 +1307,7 @@
             fmp4RepeatCounter = 0;
             neutralFmp4RepeatCounter = 0;
             neutralTsRepeatCounter = 0;
+            notifyNeutralMediaState(false, chName);
         }
         if (typeof self !== 'undefined') {
             self._resetChannelMediaCaches = resetChannelMediaCaches;
@@ -1156,6 +1375,10 @@
             return out;
         }
 
+        function readUint32BE(arr, pos) {
+            return (((arr[pos] << 24) | (arr[pos + 1] << 16) | (arr[pos + 2] << 8) | arr[pos + 3]) >>> 0);
+        }
+
         function cloneAndAdvanceFmp4(lastValidSegment, customRepeatCount) {
             if (!lastValidSegment || !lastValidSegment.buffer) {
                 return null;
@@ -1166,7 +1389,7 @@
                     ? customRepeatCount
                     : (lastValidSegment.isNeutral ? (++neutralFmp4RepeatCounter) : (++fmp4RepeatCounter));
 
-                const readU32 = (arr, pos) => ((arr[pos] << 24) | (arr[pos + 1] << 16) | (arr[pos + 2] << 8) | arr[pos + 3]) >>> 0;
+                const readU32 = readUint32BE;
                 const writeU32 = (arr, pos, val) => {
                     arr[pos] = (val >>> 24) & 0xff;
                     arr[pos + 1] = (val >>> 16) & 0xff;
@@ -1318,14 +1541,25 @@
             let hasMoof = false;
             let offset = 0;
             while (offset + 8 <= u8.length) {
-                const size = (u8[offset] << 24) | (u8[offset + 1] << 16) | (u8[offset + 2] << 8) | (u8[offset + 3] >>> 0);
+                const size = readUint32BE(u8, offset);
                 if (offset + 7 < u8.length) {
                     const b0 = u8[offset + 4], b1 = u8[offset + 5], b2 = u8[offset + 6], b3 = u8[offset + 7];
                     if (b0 === 0x66 && b1 === 0x74 && b2 === 0x79 && b3 === 0x70) hasFtyp = true;
                     else if (b0 === 0x6d && b1 === 0x6f && b2 === 0x6f && b3 === 0x76) hasMoov = true;
                     else if (b0 === 0x6d && b1 === 0x6f && b2 === 0x6f && b3 === 0x66) hasMoof = true;
                 }
-                if (size <= 0 || size > u8.length - offset) break;
+                if (size === 0) break; // ISO BMFF: box extends to end of buffer
+                if (size === 1) {
+                    // ISO BMFF: 64-bit extended largesize follows 8-byte header
+                    if (offset + 16 > u8.length) break;
+                    const hi = readUint32BE(u8, offset + 8);
+                    const lo = readUint32BE(u8, offset + 12);
+                    const largeSize = hi * 4294967296 + lo;
+                    if (largeSize < 16 || largeSize > u8.length - offset) break;
+                    offset += largeSize;
+                    continue;
+                }
+                if (size < 8 || size > u8.length - offset) break;
                 offset += size;
             }
             if (!hasMoov && !hasMoof) {
@@ -1389,10 +1623,10 @@
 
         function buildNeutralSegmentResponse({ urlStr, urlWithoutQuery, channelName, isTs, isInitSegment, advanceTs, allowInitPassthrough, rawUrl, fetchOptions }) {
             const segCodecs = resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName);
-            const profileKey = selectNeutralMp4Profile(segCodecs);
+            const profileKey = resolveEffectiveProfile(channelName, segCodecs);
             const contentType = isTs ? 'video/mp2t' : (profileKey === 'aac_only' ? 'audio/mp4' : 'video/mp4');
             const cacheKey = `${channelName || ''}|${profileKey}`;
-            const cachedInit = lastValidInitSegmentByKey[cacheKey] || (isProfileCompatible(lastValidInitSegment, profileKey) && isSameChannel(lastValidInitSegment, channelName) ? lastValidInitSegment : null);
+            const cachedInit = getCachedInitForProfile(channelName, profileKey);
             const cachedMedia = lastValidMediaSegmentByKey[cacheKey] || (isProfileCompatible(lastValidMediaSegment, profileKey) && !lastValidMediaSegment.isTs && isSameChannel(lastValidMediaSegment, channelName) ? lastValidMediaSegment : null);
             const hasValidInitForProfile = Boolean(cachedInit && cachedInit.buffer && isSameChannel(cachedInit, channelName));
             const hasValidMediaForProfile = Boolean(cachedMedia && cachedMedia.buffer && !cachedMedia.isTs && isSameChannel(cachedMedia, channelName));
@@ -1423,14 +1657,17 @@
             };
 
             if (isTs) {
+                notifyNeutralMediaState(true, channelName);
                 const bytes = advanceTs ? cloneAndAdvanceTs(neutralTsBytes, neutralTsRepeatCounter++) : neutralTsBytes;
                 return Promise.resolve(makeResp(bytes));
             }
             if (isInitSegment) {
                 if (hasValidInitForProfile && (hasValidMediaForProfile || !hasQueuedAdMediaSegments)) {
+                    markRealInitServed(channelName, profileKey);
                     return Promise.resolve(makeResp(new Uint8Array(cachedInit.buffer)));
                 }
                 if (allowInitPassthrough && !hasValidInitForProfile && !hasQueuedAdMediaSegments) {
+                    const seqBeforePassthrough = getChannelNeutralInitSeq(channelName);
                     return realFetch(rawUrl, fetchOptions).then(async (initFetchResp) => {
                         if (initFetchResp && initFetchResp.status === 200 && typeof initFetchResp.clone === 'function') {
                             const buf = await initFetchResp.clone().arrayBuffer();
@@ -1438,35 +1675,49 @@
                                 const u8 = new Uint8Array(buf);
                                 const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
                                 if (hasFtyp && hasMoov && !hasMoof) {
-                                    const detectedProfile = detectInitBoxCodecProfile(u8);
-                                    const effProfile = detectedProfile !== 'default' ? detectedProfile : profileKey;
-                                    const entry = { buffer: buf, contentType, url: urlStr, urlWithoutQuery, channelName, codecProfile: effProfile };
-                                    lastValidInitSegment = entry;
-                                    if (channelName) lastValidInitSegmentByChannel[channelName] = entry;
-                                    lastValidInitSegmentByKey[`${channelName || ''}|${effProfile}`] = entry;
+                                    cacheLiveInitEntry(buf, contentType, urlStr, urlWithoutQuery, channelName, profileKey, seqBeforePassthrough);
                                     return initFetchResp;
                                 }
                             }
                         }
+                        markNeutralInitServed(channelName, profileKey);
                         return makeResp(neutralProfile.initBytes);
-                    }).catch(() => makeResp(neutralProfile.initBytes));
+                    }).catch(() => {
+                        markNeutralInitServed(channelName, profileKey);
+                        return makeResp(neutralProfile.initBytes);
+                    });
                 }
+                markNeutralInitServed(channelName, profileKey);
                 return Promise.resolve(makeResp(neutralProfile.initBytes));
             }
-            if (hasValidMediaForProfile) {
+            const neutralInitActive = isNeutralInitActive(channelName, profileKey);
+            if (hasValidMediaForProfile && (!neutralInitActive || hasValidInitForProfile)) {
+                notifyNeutralMediaState(true, channelName);
                 const nextLiveRepeat = (fmp4RepeatCounterByKey[cacheKey] || 0) + 1;
                 fmp4RepeatCounterByKey[cacheKey] = nextLiveRepeat;
                 fmp4RepeatCounter = nextLiveRepeat;
-                return Promise.resolve(makeResp(cloneAndAdvanceFmp4(cachedMedia, nextLiveRepeat)));
+                const advancedLive = cloneAndAdvanceFmp4(cachedMedia, nextLiveRepeat);
+                if (neutralInitActive && hasValidInitForProfile && advancedLive) {
+                    markRealInitServed(channelName, profileKey);
+                    return Promise.resolve(makeResp(concatUint8Arrays(new Uint8Array(cachedInit.buffer), advancedLive)));
+                }
+                return Promise.resolve(makeResp(advancedLive));
             }
+            notifyNeutralMediaState(true, channelName);
             const nextNeutralRepeat = neutralFmp4RepeatCounterByKey[cacheKey] || 0;
             neutralFmp4RepeatCounterByKey[cacheKey] = nextNeutralRepeat + 1;
             neutralFmp4RepeatCounter = nextNeutralRepeat + 1;
-            return Promise.resolve(makeResp(cloneAndAdvanceFmp4({
+            const advancedNeutral = cloneAndAdvanceFmp4({
                 buffer: neutralProfile.mediaBytes.buffer.slice(neutralProfile.mediaBytes.byteOffset, neutralProfile.mediaBytes.byteOffset + neutralProfile.mediaBytes.byteLength),
                 isNeutral: true,
                 isLegacyHalfSec: neutralProfile.isLegacyHalfSec
-            }, nextNeutralRepeat)));
+            }, nextNeutralRepeat);
+            const needsNeutralInitPrefix = Boolean(hasValidInitForProfile || hasRealInitForProfile(channelName, profileKey));
+            if (needsNeutralInitPrefix && advancedNeutral && neutralProfile.initBytes) {
+                markNeutralInitServed(channelName, profileKey);
+                return Promise.resolve(makeResp(concatUint8Arrays(neutralProfile.initBytes, advancedNeutral)));
+            }
+            return Promise.resolve(makeResp(advancedNeutral));
         }
 
         function parseUsherTokenInfo(usherUrlStr) {
@@ -1612,7 +1863,7 @@
                 parentAbortHandler = () => ctrl.abort();
                 fetchOpts.signal.addEventListener('abort', parentAbortHandler, { once: true });
             }
-            const timeout = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+            const timeout = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
             const reqSignal = ctrl ? ctrl.signal : fetchOpts?.signal;
 
             const probeAuthProfile = async (profile) => {
@@ -1718,7 +1969,7 @@
                     parentAbortHandler = () => ctrl.abort();
                     fetchOpts.signal.addEventListener('abort', parentAbortHandler, { once: true });
                 }
-                const timeout = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+                const timeout = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
                 const reqSignal = ctrl ? ctrl.signal : fetchOpts?.signal;
                 try {
                     let tokResp = await getAccessToken(cleanCh, profile.playerType, reqSignal, true, profile.platform, true);
@@ -1789,6 +2040,8 @@
                 ? String(options.method)
                 : (url && typeof url === 'object' && url.method ? String(url.method) : 'GET')
             ).toUpperCase();
+            const fetchSignal = (options && options.signal) || (url && typeof url === 'object' && url.signal) || null;
+            const isFetchAborted = (err) => Boolean(err?.name === 'AbortError' || fetchSignal?.aborted);
 
             let channelName = '';
             try {
@@ -1939,7 +2192,7 @@
                     try {
                         resp = await realFetch(usherUrl, fetchOpts);
                     } catch (fetchErr) {
-                        if (fetchErr?.name === 'AbortError' || fetchOpts?.signal?.aborted) {
+                        if (isFetchAborted(fetchErr) || fetchOpts?.signal?.aborted) {
                             throw fetchErr;
                         }
                         safeWarn('[TwitchAdBlocker] Usher network fetch error:', fetchErr);
@@ -2078,22 +2331,25 @@
                         const prevVariantUrl = existingStreamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8.*$/m)?.[0];
                         const nextVariantUrl = encodingsM3u8.match(/^https:.*\.m3u8.*$/m)?.[0];
                         const isVariantSessionChanged = Boolean(existingStreamInfo && prevVariantUrl && nextVariantUrl && prevVariantUrl.split('?')[0] !== nextVariantUrl.split('?')[0]);
-                        const isChannelSwitched = Boolean(prevActiveChannel && channelName && prevActiveChannel !== channelName);
+                        const isChannelSwitched = Boolean(prevActiveChannel && channelName && prevActiveChannel.toLowerCase() !== channelName.toLowerCase());
                         const isNewStreamSession = !existingStreamInfo || !existingStreamInfo.EncodingsM3U8 || isVariantSessionChanged || isChannelSwitched;
-                        if (!isCachedMaster && isNewStreamSession) {
+                        const shouldResetMediaCaches = !existingStreamInfo || !existingStreamInfo.EncodingsM3U8 || isChannelSwitched;
+                        const preservedCodecs = (!isChannelSwitched && existingStreamInfo && existingStreamInfo.ActiveCodecs) ? existingStreamInfo.ActiveCodecs : '';
+                        const preservedIsFmp4 = Boolean(!isChannelSwitched && existingStreamInfo && existingStreamInfo.isFmp4);
+                        if (!isCachedMaster && shouldResetMediaCaches) {
                             resetChannelMediaCaches(channelName);
-                            if (existingStreamInfo) {
-                                existingStreamInfo.lastRemovedLeadingCount = 0;
-                                existingStreamInfo.IsShowingAd = false;
-                                existingStreamInfo.IsMidroll = false;
-                                existingStreamInfo.IsStrippingAdSegments = false;
-                                existingStreamInfo.allBackupsAdvertisingUntil = 0;
-                                existingStreamInfo.proactiveProfile = null;
-                                existingStreamInfo.proactiveHighResProfile = null;
-                                if (existingStreamInfo.variantStates) existingStreamInfo.variantStates.clear();
-                                delete existingStreamInfo._lastMapVariantKey;
-                                delete existingStreamInfo._lastNativeMapVariantKey;
-                            }
+                        }
+                        if (!isCachedMaster && isNewStreamSession && existingStreamInfo) {
+                            existingStreamInfo.lastRemovedLeadingCount = 0;
+                            existingStreamInfo.IsShowingAd = false;
+                            existingStreamInfo.IsMidroll = false;
+                            existingStreamInfo.IsStrippingAdSegments = false;
+                            existingStreamInfo.allBackupsAdvertisingUntil = 0;
+                            existingStreamInfo.proactiveProfile = null;
+                            existingStreamInfo.proactiveHighResProfile = null;
+                            if (existingStreamInfo.variantStates) existingStreamInfo.variantStates.clear();
+                            delete existingStreamInfo._lastMapVariantKey;
+                            delete existingStreamInfo._lastNativeMapVariantKey;
                         }
                         try {
                             const serverTime = getServerTimeFromM3u8(encodingsM3u8);
@@ -2138,6 +2394,8 @@
                                     hasStartedLive: false,
                                     prerollOnlyPollCount: 0,
                                     isBaseToken: isBaseToken,
+                                    ActiveCodecs: preservedCodecs || undefined,
+                                    isFmp4: preservedIsFmp4,
                                     proactiveProfile: proactiveProfile || null,
                                     proactiveHighResProfile: proactiveHighResProfile || null
                                 };
@@ -2173,7 +2431,7 @@
                         headers: cleanResponseHeaders(null, 'application/vnd.apple.mpegurl')
                     });
                 }).catch(function (err) {
-                    if (err?.name === 'AbortError' || options?.signal?.aborted) {
+                    if (isFetchAborted(err)) {
                         throw err;
                     }
                     safeError('[TwitchAdBlocker] Master playlist fetch completely failed, shielding 200 OK:', err);
@@ -2238,7 +2496,7 @@
                                 return response;
                             }
                         } catch (e) {
-                            if (e?.name === 'AbortError' || options?.signal?.aborted) {
+                            if (isFetchAborted(e)) {
                                 throw e;
                             }
                             const cached = lastValidPlaylistByUrl[urlStr] || lastValidPlaylistByUrl[urlWithoutQuery];
@@ -2311,7 +2569,7 @@
                         return response;
                     }
                 }).catch(async function (err) {
-                    if (err?.name === 'AbortError' || options?.signal?.aborted) {
+                    if (isFetchAborted(err)) {
                         throw err;
                     }
                     safeWarn('[TwitchAdBlocker] Fetch failed for m3u8 playlist, retrying safely:', err);
@@ -2321,7 +2579,7 @@
                             return retryResp;
                         }
                     } catch (retryErr) {
-                        if (retryErr?.name === 'AbortError' || options?.signal?.aborted) {
+                        if (isFetchAborted(retryErr)) {
                             throw retryErr;
                         }
                         safeError('[TwitchAdBlocker] Retry failed for m3u8 playlist, recovering safely:', retryErr);
@@ -2350,65 +2608,104 @@
                     });
                 });
             }
-            return realFetch(url, options).then(function (response) {
+            const isMediaChunkReq = reqMethod === 'GET' && !urlWithoutQuery.endsWith('.m3u8') &&
+                (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
+            const isTsChunkReq = isMediaChunkReq && urlWithoutQuery.endsWith('.ts');
+            const isLikelyLiveInitReq = isMediaChunkReq && !isTsChunkReq && !isAdInCache && !isKnownAdPattern && (
+                isInitMapUrl(urlWithoutQuery) ||
+                (typeof LiveInitMapCache !== 'undefined' && (LiveInitMapCache.has(urlStr) || LiveInitMapCache.has(urlWithoutQuery)))
+            );
+            const preFetchCodecs = isMediaChunkReq ? resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName) : '';
+            const preFetchProfile = isMediaChunkReq ? resolveEffectiveProfile(channelName, preFetchCodecs) : 'default';
+            const preFetchNeutralSeq = (isMediaChunkReq && !isTsChunkReq) ? getChannelNeutralInitSeq(channelName) : 0;
+            if (isLikelyLiveInitReq) {
+                hasServedRealInitByKey[`${channelName || ''}|${preFetchProfile}`] = true;
+            }
+            return realFetch(url, options).then(async function (response) {
                 if (response && response.status === 206) {
                     return response;
                 }
                 if (response && response.status === 200) {
-                    const isMediaChunk = reqMethod === 'GET' && (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
-                    if (isMediaChunk && !isAdInCache && !isKnownAdPattern && !urlWithoutQuery.endsWith('.m3u8')) {
+                    const isMediaChunk = isMediaChunkReq;
+                    if (isMediaChunk && !isAdInCache && !isKnownAdPattern) {
+                        let bodyConsumed = false;
                         try {
-                            const isTsChunk = urlWithoutQuery.endsWith('.ts');
-                            const isInitChunk = !isTsChunk && (
-                                isInitMapUrl(urlWithoutQuery) ||
-                                (typeof LiveInitMapCache !== 'undefined' && (LiveInitMapCache.has(urlStr) || LiveInitMapCache.has(urlWithoutQuery)))
-                            );
+                            const isTsChunk = isTsChunkReq;
+                            const isInitChunk = isLikelyLiveInitReq;
                             const cType = (response.headers && typeof response.headers.get === 'function' && response.headers.get('content-type')) || (isTsChunk ? 'video/mp2t' : 'video/mp4');
-                            const segCodecs = resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName);
-                            const expectedProfile = selectNeutralMp4Profile(segCodecs);
+                            const segCodecs = preFetchCodecs || resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName);
+                            const expectedProfile = resolveEffectiveProfile(channelName, segCodecs);
+
+                            if (!isTsChunk && !isInitChunk && isNeutralInitActive(channelName, expectedProfile) && typeof response.arrayBuffer === 'function') {
+                                bodyConsumed = true;
+                                const buf = await response.arrayBuffer();
+                                if (buf && buf.byteLength > 0) {
+                                    const u8 = new Uint8Array(buf);
+                                    const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
+                                    if (hasFtyp && hasMoov && !hasMoof) {
+                                        cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
+                                        return new Response(buf, {
+                                            status: 200,
+                                            statusText: response.statusText || 'OK',
+                                            headers: cleanResponseHeaders(response.headers, cType)
+                                        });
+                                    }
+                                    cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile);
+
+                                    const cachedInit = getCachedInitForProfile(channelName, expectedProfile);
+                                    if (hasFtyp && hasMoov) {
+                                        markRealInitServed(channelName, expectedProfile);
+                                    } else if (cachedInit && cachedInit.buffer) {
+                                        const combined = concatUint8Arrays(new Uint8Array(cachedInit.buffer), u8);
+                                        markRealInitServed(channelName, expectedProfile);
+                                        return new Response(combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength), {
+                                            status: 200,
+                                            statusText: response.statusText || 'OK',
+                                            headers: cleanResponseHeaders(response.headers, cType)
+                                        });
+                                    }
+                                }
+                                return new Response(buf, {
+                                    status: 200,
+                                    statusText: response.statusText || 'OK',
+                                    headers: cleanResponseHeaders(response.headers, cType)
+                                });
+                            }
+
+                            if (isInitChunk) {
+                                markRealInitServed(channelName, expectedProfile, preFetchNeutralSeq);
+                            } else if (isTsChunk) {
+                                notifyNeutralMediaState(false, channelName);
+                            }
                             if (typeof response.clone === 'function') {
                                 const cloned = response.clone();
                                 cloned.arrayBuffer().then(function (buf) {
                                     if (buf && buf.byteLength > 0) {
                                         if (isInitChunk) {
-                                            const u8 = new Uint8Array(buf);
-                                            const detectedProfile = detectInitBoxCodecProfile(u8);
-                                            const effProfile = detectedProfile !== 'default' ? detectedProfile : expectedProfile;
-                                            const entry = { buffer: buf, contentType: cType, url: urlStr, urlWithoutQuery: urlWithoutQuery, channelName: channelName, codecProfile: effProfile };
-                                            lastValidInitSegment = entry;
-                                            if (channelName) lastValidInitSegmentByChannel[channelName] = entry;
-                                            lastValidInitSegmentByKey[`${channelName || ''}|${effProfile}`] = entry;
+                                            cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
                                         } else if (!isTsChunk) {
                                             const u8 = new Uint8Array(buf);
                                             const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
                                             if (hasFtyp && hasMoov && !hasMoof) {
-                                                const detectedProfile = detectInitBoxCodecProfile(u8);
-                                                const effProfile = detectedProfile !== 'default' ? detectedProfile : expectedProfile;
-                                                const entry = { buffer: buf, contentType: cType, url: urlStr, urlWithoutQuery: urlWithoutQuery, channelName: channelName, codecProfile: effProfile };
-                                                lastValidInitSegment = entry;
-                                                if (channelName) lastValidInitSegmentByChannel[channelName] = entry;
-                                                lastValidInitSegmentByKey[`${channelName || ''}|${effProfile}`] = entry;
+                                                cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
                                             } else {
-                                                const cacheKey = `${channelName || ''}|${expectedProfile}`;
-                                                const entry = { buffer: buf, contentType: cType, isTs: false, url: urlStr, channelName: channelName, codecProfile: expectedProfile };
-                                                lastValidMediaSegment = entry;
-                                                if (channelName) lastValidMediaSegmentByChannel[channelName] = entry;
-                                                lastValidMediaSegmentByKey[cacheKey] = entry;
-                                                fmp4RepeatCounter = 0;
-                                                neutralFmp4RepeatCounter = 0;
-                                                fmp4RepeatCounterByKey[cacheKey] = 0;
-                                                neutralFmp4RepeatCounterByKey[cacheKey] = 0;
+                                                cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile);
                                             }
                                         } else {
                                             lastValidMediaSegment = { buffer: buf, contentType: cType, isTs: isTsChunk, url: urlStr, channelName: channelName };
                                             if (channelName) lastValidMediaSegmentByChannel[channelName] = lastValidMediaSegment;
                                             fmp4RepeatCounter = 0;
                                             neutralFmp4RepeatCounter = 0;
+                                            notifyNeutralMediaState(false, channelName);
                                         }
                                     }
                                 }).catch(function () {});
                             }
-                        } catch (e) {}
+                        } catch (e) {
+                            if (isFetchAborted(e) || bodyConsumed || response.bodyUsed) {
+                                throw e;
+                            }
+                        }
                     }
                     return response;
                 }
@@ -2435,7 +2732,7 @@
                 }
                 return response;
             }).catch(async function (err) {
-                if (err?.name === 'AbortError' || options?.signal?.aborted) {
+                if (isFetchAborted(err)) {
                     throw err;
                 }
                 const isMediaChunk = reqMethod === 'GET' && (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
@@ -2507,14 +2804,85 @@
                 nativeSourceMapTag: canInheritFlatNativeMap ? (streamInfo.nativeSourceMapTag || null) : null,
                 lastLiveKeyTag: canInheritFlatFlow ? (streamInfo.lastLiveKeyTag || null) : null,
                 activeBackupPlayerType: canInheritFlatFlow ? (streamInfo.ActiveBackupPlayerType || null) : null,
-                hasStartedLive: Boolean(streamInfo.hasStartedLive),
+                hasStartedLive: canInheritFlatFlow ? Boolean(streamInfo.hasStartedLive) : false,
+                isMidroll: canInheritFlatFlow ? Boolean(streamInfo.IsMidroll) : false,
                 prerollOnlyPollCount: canInheritFlatFlow ? (streamInfo.prerollOnlyPollCount || 0) : 0,
                 lastRemovedLeadingCount: canInheritFlatFlow ? (streamInfo.lastRemovedLeadingCount || 0) : 0,
-                lastSegmentType: canInheritFlatFlow ? (streamInfo.lastSegmentType || null) : null
+                lastSegmentType: canInheritFlatFlow ? (streamInfo.lastSegmentType || null) : null,
+                syntheticDiscSeqs: new Set(),
+                slidOutSyntheticDiscOffset: 0,
+                lastOutMediaSeq: -1,
+                lastOutDiscSeq: -1,
+                lastOutMaxDsn: -1,
+                hasObservedNativeDiscontinuity: false
             };
             streamInfo.variantStates.set(variantKey, variantState);
             while (streamInfo.variantStates.size > 20) {
                 streamInfo.variantStates.delete(streamInfo.variantStates.keys().next().value);
+            }
+        }
+        if (!variantState.syntheticDiscSeqs) variantState.syntheticDiscSeqs = new Set();
+        if (typeof variantState.slidOutSyntheticDiscOffset !== 'number') variantState.slidOutSyntheticDiscOffset = 0;
+        if (typeof variantState.lastOutMediaSeq !== 'number') variantState.lastOutMediaSeq = -1;
+        if (typeof variantState.lastOutDiscSeq !== 'number') variantState.lastOutDiscSeq = -1;
+        if (typeof variantState.lastOutMaxDsn !== 'number') variantState.lastOutMaxDsn = -1;
+        if (typeof variantState.isMidroll !== 'boolean') variantState.isMidroll = false;
+
+        function detectAdRollType(playlistText) {
+            if (!playlistText || typeof playlistText !== 'string') return null;
+            let lastRollType = null;
+            const rollRegex = /X-TV-TWITCH-AD-ROLL-TYPE=(?:"([^"]+)"|([^,\s]+))/gi;
+            let rollMatch;
+            while ((rollMatch = rollRegex.exec(playlistText)) !== null) {
+                const rawVal = (rollMatch[1] || rollMatch[2] || '').toUpperCase();
+                if (rawVal.includes('PREROLL')) lastRollType = 'PREROLL';
+                else if (rawVal.includes('MIDROLL')) lastRollType = 'MIDROLL';
+            }
+            if (lastRollType) return lastRollType;
+            if (
+                playlistText.includes('"MIDROLL"') ||
+                playlistText.includes('"midroll"') ||
+                /ID="[^"]*midroll[^"]*"/i.test(playlistText) ||
+                /CLASS="[^"]*midroll[^"]*"/i.test(playlistText)
+            ) {
+                return 'MIDROLL';
+            }
+            if (
+                playlistText.includes('"PREROLL"') ||
+                playlistText.includes('"preroll"') ||
+                /ID="[^"]*preroll[^"]*"/i.test(playlistText) ||
+                /CLASS="[^"]*preroll[^"]*"/i.test(playlistText)
+            ) {
+                return 'PREROLL';
+            }
+            return null;
+        }
+
+        function updateDiscontinuitySequence(headers, delta) {
+            if (delta <= 0) return;
+            let found = false;
+            for (let idx = 0; idx < headers.length; idx++) {
+                if (headers[idx].startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                    const val = parseInt(headers[idx].split(':')[1], 10);
+                    if (!isNaN(val)) {
+                        headers[idx] = `#EXT-X-DISCONTINUITY-SEQUENCE:${val + delta}`;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                const mediaSeqIdx = headers.findIndex(h => h.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+                if (mediaSeqIdx !== -1) {
+                    headers.splice(mediaSeqIdx + 1, 0, `#EXT-X-DISCONTINUITY-SEQUENCE:${delta}`);
+                } else {
+                    const m3uIdx = headers.findIndex(h => h.startsWith('#EXTM3U'));
+                    if (m3uIdx !== -1) {
+                        headers.splice(m3uIdx + 1, 0, `#EXT-X-DISCONTINUITY-SEQUENCE:${delta}`);
+                    } else {
+                        headers.unshift(`#EXT-X-DISCONTINUITY-SEQUENCE:${delta}`);
+                    }
+                }
             }
         }
         const saveLiveMapTag = (tag) => {
@@ -2661,7 +3029,9 @@
                     tags: currentTags,
                     url: segmentUrl,
                     fullUrl: fullSegmentUrl,
-                    isAd: isAd
+                    isAd: isAd,
+                    nativeDiscontinuityCount: currentTags.filter(t => t === '#EXT-X-DISCONTINUITY').length,
+                    addedSyntheticDiscontinuity: false
                 });
                 currentTags = [];
             }
@@ -2833,11 +3203,13 @@
 
             const isTransition = (currType !== prevType);
             const shouldHaveDiscontinuity = isTransition || streamInfo.discontinuitySegments.has(seg.fullUrl) || streamInfo.discontinuitySegments.has(seg.url);
-            const hasExistingDisc = seg.tags.some(t => t === '#EXT-X-DISCONTINUITY');
+            const hasHeaderNativeDisc = i === 0 && headerLines.includes('#EXT-X-DISCONTINUITY');
+            const hasExistingDisc = hasHeaderNativeDisc || seg.tags.some(t => t === '#EXT-X-DISCONTINUITY');
 
             if (shouldHaveDiscontinuity) {
                 if (!hasExistingDisc) {
                     seg.tags.unshift('#EXT-X-DISCONTINUITY');
+                    seg.addedSyntheticDiscontinuity = true;
                 }
                 streamInfo.discontinuitySegments.add(seg.fullUrl);
                 streamInfo.discontinuitySegments.add(seg.url);
@@ -2859,21 +3231,20 @@
             prevType = currType;
         }
 
-        const isExplicitMidroll = Boolean(
-            streamInfo.IsMidroll ||
-            textStr.includes('"MIDROLL"') ||
-            textStr.includes('"midroll"') ||
-            /ID="[^"]*midroll[^"]*"/i.test(textStr) ||
-            /CLASS="[^"]*midroll[^"]*"/i.test(textStr)
-        );
-
-        const isContinuousPlayback = (variantState.hasStartedLive === true);
-        const isMidroll = isExplicitMidroll || isContinuousPlayback;
-
         let leadingAdCount = 0;
         while (leadingAdCount < segments.length && segments[leadingAdCount].isAd) {
             leadingAdCount++;
         }
+
+        const adRollType = detectAdRollType(textStr);
+        const isExplicitPreroll = adRollType === 'PREROLL';
+        const isExplicitMidroll = !isExplicitPreroll && Boolean(
+            variantState.isMidroll ||
+            adRollType === 'MIDROLL'
+        );
+        const isContinuousPlayback = !isExplicitPreroll && (variantState.hasStartedLive === true);
+        const hasLeadingLiveBeforeAd = !isExplicitPreroll && leadingAdCount === 0 && hasStrippedAdSegments;
+        const isMidroll = isExplicitMidroll || isContinuousPlayback || hasLeadingLiveBeforeAd;
 
         let segmentsToOutput = segments;
         let removedLeadingCount = 0;
@@ -2883,6 +3254,7 @@
             // For MPEG-TS (.ts), preserve all segments, natural durations, and sequence numbers.
             // For fMP4 (.mp4 / .m4s), remove ad segments only at playlist boundaries (leading or trailing)
             // so HLS #EXT-X-MEDIA-SEQUENCE always matches the exact true segment sequence.
+            variantState.isMidroll = true;
             streamInfo.IsMidroll = true;
             variantState.prerollOnlyPollCount = 0;
             streamInfo.prerollOnlyPollCount = 0;
@@ -2922,11 +3294,14 @@
                 streamInfo.hasStartedLive = true;
             }
             if (leadingAdCount === 0 && !hasStrippedAdSegments) {
+                variantState.isMidroll = false;
                 streamInfo.IsMidroll = false;
                 streamInfo.NumStrippedAdSegments = 0;
             }
         } else {
-            // Preroll at stream startup (hasStartedLive is false):
+            // Preroll at stream startup (variant hasStartedLive is false or explicit PREROLL):
+            variantState.isMidroll = false;
+            streamInfo.IsMidroll = false;
             if (leadingAdCount > 0) {
                 const hasLiveSegments = leadingAdCount < segments.length;
                 if (hasLiveSegments) {
@@ -2942,6 +3317,9 @@
                     // R1.2: If the playlist contains only preroll segments, force immediate transition
                     // to live edge using non-blocking processing (keep only the last segment with minimal duration
                     // on initial poll, and smoothly advance on consecutive polls).
+                    if (isExplicitPreroll) {
+                        variantState.hasStartedLive = false;
+                    }
                     const keepCount = segments.length > 5 ? 2 : 1;
                     if (segments.length > keepCount) {
                         removedLeadingCount = segments.length - keepCount;
@@ -2966,14 +3344,51 @@
             }
         }
 
+        let hasExplicitMediaSeq = false;
+        let rawMediaSeq = 0;
+        let rawDiscSeq = 0;
+        for (let idx = 0; idx < headerLines.length; idx++) {
+            if (headerLines[idx].startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                const val = parseInt(headerLines[idx].split(':')[1], 10);
+                if (!isNaN(val) && val >= 0) {
+                    rawMediaSeq = val;
+                    hasExplicitMediaSeq = true;
+                }
+            } else if (headerLines[idx].startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                const val = parseInt(headerLines[idx].split(':')[1], 10);
+                if (!isNaN(val) && val >= 0) rawDiscSeq = val;
+            }
+        }
+        const outMediaSeq = rawMediaSeq + removedLeadingCount;
+        if (hasExplicitMediaSeq && variantState.lastOutMediaSeq >= 0 && outMediaSeq < variantState.lastOutMediaSeq) {
+            const prevDiscFloor = Math.max(
+                variantState.lastOutDiscSeq >= 0 ? variantState.lastOutDiscSeq : 0,
+                variantState.lastOutMaxDsn >= 0 ? variantState.lastOutMaxDsn : 0
+            );
+            variantState.syntheticDiscSeqs.clear();
+            variantState.slidOutSyntheticDiscOffset = Math.max(0, prevDiscFloor - rawDiscSeq);
+            variantState.hasObservedNativeDiscontinuity = false;
+        }
+
+        let removedNativeDiscCount = 0;
+        let removedHeaderDiscCount = 0;
         if (segmentsToOutput.length > 0 && removedLeadingCount > 0) {
             const firstOutputSeg = segmentsToOutput[0];
-            if (!firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
-                firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
+
+            // Remove #EXT-X-DISCONTINUITY tags in headerLines that belonged to removed leading segment 0
+            for (let hIdx = headerLines.length - 1; hIdx >= 0; hIdx--) {
+                if (headerLines[hIdx] === '#EXT-X-DISCONTINUITY') {
+                    headerLines.splice(hIdx, 1);
+                    removedNativeDiscCount++;
+                    removedHeaderDiscCount++;
+                }
             }
-            if (!firstOutputSeg.isAd) {
-                streamInfo.discontinuitySegments.add(firstOutputSeg.fullUrl);
-                streamInfo.discontinuitySegments.add(firstOutputSeg.url);
+            for (let rIdx = 0; rIdx < removedLeadingCount; rIdx++) {
+                const segNativeDiscs = segments[rIdx].nativeDiscontinuityCount || 0;
+                removedNativeDiscCount += segNativeDiscs;
+                if (hasExplicitMediaSeq && (segNativeDiscs > 0 || (rIdx === 0 && removedHeaderDiscCount > 0))) {
+                    variantState.syntheticDiscSeqs.delete(rawMediaSeq + rIdx);
+                }
             }
 
             // Remove headerMapTag from headerLines when leading ad segments are stripped and firstOutputSeg is live
@@ -2983,8 +3398,36 @@
                     headerLines.splice(mapIdx, 1);
                 }
             }
-            while (headerLines.length > 0 && (headerLines[headerLines.length - 1] === '#EXT-X-DISCONTINUITY' || headerLines[headerLines.length - 1].startsWith('#EXT-X-PROGRAM-DATE-TIME:'))) {
+            while (headerLines.length > 0 && headerLines[headerLines.length - 1].startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
                 headerLines.pop();
+            }
+
+            if (rawDiscSeq > 0 || removedNativeDiscCount > 0 || firstOutputSeg.nativeDiscontinuityCount > 0) {
+                variantState.hasObservedNativeDiscontinuity = true;
+            }
+            const hasNativeDiscontinuityContext = Boolean(
+                rawDiscSeq > 0 ||
+                removedNativeDiscCount > 0 ||
+                firstOutputSeg.nativeDiscontinuityCount > 0 ||
+                variantState.hasObservedNativeDiscontinuity
+            );
+
+            if (!firstOutputSeg.isAd) {
+                if (!firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                    firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
+                    firstOutputSeg.addedSyntheticDiscontinuity = true;
+                }
+                streamInfo.discontinuitySegments.add(firstOutputSeg.fullUrl);
+                streamInfo.discontinuitySegments.add(firstOutputSeg.url);
+            } else {
+                const needsInitialSyntheticDisc = !hasNativeDiscontinuityContext && (
+                    (variantState.syntheticDiscSeqs.size === 0 && variantState.slidOutSyntheticDiscOffset === 0) ||
+                    (hasExplicitMediaSeq && variantState.syntheticDiscSeqs.has(outMediaSeq))
+                );
+                if (needsInitialSyntheticDisc && !firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                    firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
+                    firstOutputSeg.addedSyntheticDiscontinuity = true;
+                }
             }
 
             const candidateHeaderMap = (!headerMapIsAd && headerMapTag && !isMapTagKnownAd(headerMapTag)) ? headerMapTag : null;
@@ -3000,6 +3443,41 @@
                 } else {
                     firstOutputSeg.tags.unshift(effectiveLiveMap);
                 }
+            }
+        }
+
+        if (segmentsToOutput.length > 0) {
+            if (hasExplicitMediaSeq) {
+                for (let idx = 0; idx < segmentsToOutput.length; idx++) {
+                    const seg = segmentsToOutput[idx];
+                    const segSeq = outMediaSeq + idx;
+                    if (seg.addedSyntheticDiscontinuity) {
+                        variantState.syntheticDiscSeqs.add(segSeq);
+                    } else if (variantState.syntheticDiscSeqs.has(segSeq)) {
+                        const hasNativeDisc = seg.nativeDiscontinuityCount > 0 || (idx === 0 && headerLines.includes('#EXT-X-DISCONTINUITY'));
+                        if (hasNativeDisc) {
+                            variantState.syntheticDiscSeqs.delete(segSeq);
+                        } else if (!seg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                            seg.tags.unshift('#EXT-X-DISCONTINUITY');
+                        }
+                    }
+                }
+                for (const trackedSeq of Array.from(variantState.syntheticDiscSeqs)) {
+                    if (trackedSeq < outMediaSeq) {
+                        variantState.syntheticDiscSeqs.delete(trackedSeq);
+                        variantState.slidOutSyntheticDiscOffset++;
+                    }
+                }
+                variantState.lastOutMediaSeq = outMediaSeq;
+            }
+            let totalDiscSeqDelta = removedNativeDiscCount + (hasExplicitMediaSeq ? variantState.slidOutSyntheticDiscOffset : 0);
+            if (hasExplicitMediaSeq && variantState.lastOutDiscSeq >= 0 && (rawDiscSeq + totalDiscSeqDelta) < variantState.lastOutDiscSeq) {
+                const deficit = variantState.lastOutDiscSeq - (rawDiscSeq + totalDiscSeqDelta);
+                variantState.slidOutSyntheticDiscOffset += deficit;
+                totalDiscSeqDelta += deficit;
+            }
+            if (totalDiscSeqDelta > 0) {
+                updateDiscontinuitySequence(headerLines, totalDiscSeqDelta);
             }
         }
 
@@ -3084,6 +3562,20 @@
             }
             sanitizedLines.push(line);
         }
+
+        let emittedDiscSeq = 0;
+        let emittedInlineDiscs = 0;
+        for (let idx = 0; idx < sanitizedLines.length; idx++) {
+            const ln = sanitizedLines[idx];
+            if (ln.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                const parsed = parseInt(ln.split(':')[1], 10);
+                if (!isNaN(parsed) && parsed >= 0) emittedDiscSeq = parsed;
+            } else if (ln === '#EXT-X-DISCONTINUITY') {
+                emittedInlineDiscs++;
+            }
+        }
+        variantState.lastOutDiscSeq = emittedDiscSeq;
+        variantState.lastOutMaxDsn = emittedDiscSeq + emittedInlineDiscs;
 
         return sanitizedLines.join('\n');
     }
@@ -3176,41 +3668,60 @@
         if (textStr.includes('#EXT-X-MAP') || /\.(?:mp4|m4s)(?:\?|$)/im.test(textStr)) {
             streamInfo.isFmp4 = true;
         }
-        const registerPlaylistSegmentCodecs = (playlistBody, codecsValue) => {
+        const registerPlaylistSegmentCodecs = (playlistBody, codecsValue, registerCleanLiveMaps = false) => {
             if (typeof playlistBody !== 'string') return;
             const hasCodecMap = Boolean(codecsValue && typeof SegmentCodecByUrl !== 'undefined' && SegmentCodecByUrl);
             const hasChannelMap = Boolean(streamInfo.ChannelName && typeof SegmentChannelByUrl !== 'undefined' && SegmentChannelByUrl);
-            if (!hasCodecMap && !hasChannelMap) return;
+            const canRegisterLiveMaps = Boolean(registerCleanLiveMaps && typeof LiveInitMapCache !== 'undefined' && LiveInitMapCache);
+            if (!hasCodecMap && !hasChannelMap && !canRegisterLiveMaps) return;
             const pLines = playlistBody.replaceAll('\r', '').split('\n');
             for (let idx = 0; idx < pLines.length; idx++) {
                 const l = pLines[idx].trim();
                 if (!l) continue;
                 let targetUri = null;
+                let isMapLine = false;
                 if (!l.startsWith('#')) {
                     targetUri = l;
                 } else if (l.startsWith('#EXT-X-MAP:')) {
                     const m = l.match(/URI="([^"]+)"/);
-                    if (m && m[1]) targetUri = m[1];
+                    if (m && m[1]) {
+                        targetUri = m[1];
+                        isMapLine = true;
+                    }
                 }
                 if (!targetUri) continue;
                 let fullUri = targetUri;
                 try { fullUri = new URL(targetUri, url).href; } catch (e) {}
                 const isAbsoluteTarget = /^https?:\/\//i.test(targetUri);
+                const targetNoQ = targetUri.split('?')[0];
+                const fullNoQ = fullUri.split('?')[0];
                 if (hasCodecMap) {
                     if (isAbsoluteTarget) {
                         SegmentCodecByUrl.set(targetUri, codecsValue);
-                        SegmentCodecByUrl.set(targetUri.split('?')[0], codecsValue);
+                        SegmentCodecByUrl.set(targetNoQ, codecsValue);
                     }
                     SegmentCodecByUrl.set(fullUri, codecsValue);
-                    SegmentCodecByUrl.set(fullUri.split('?')[0], codecsValue);
+                    SegmentCodecByUrl.set(fullNoQ, codecsValue);
                 }
                 if (hasChannelMap) {
                     if (isAbsoluteTarget) {
                         SegmentChannelByUrl.set(targetUri, streamInfo.ChannelName);
-                        SegmentChannelByUrl.set(targetUri.split('?')[0], streamInfo.ChannelName);
+                        SegmentChannelByUrl.set(targetNoQ, streamInfo.ChannelName);
                     }
                     SegmentChannelByUrl.set(fullUri, streamInfo.ChannelName);
-                    SegmentChannelByUrl.set(fullUri.split('?')[0], streamInfo.ChannelName);
+                    SegmentChannelByUrl.set(fullNoQ, streamInfo.ChannelName);
+                }
+                if (canRegisterLiveMaps && isMapLine && !/commercial|stitched|amazon|twitch-ad|ad-break/i.test(targetUri) && !/commercial|stitched|amazon|twitch-ad|ad-break/i.test(fullUri)) {
+                    const isKnownAdMap = (typeof AdInitMapCache !== 'undefined' && (AdInitMapCache.has(targetUri) || AdInitMapCache.has(targetNoQ) || AdInitMapCache.has(fullUri) || AdInitMapCache.has(fullNoQ))) ||
+                        (typeof AdSegmentCache !== 'undefined' && (AdSegmentCache.has(targetUri) || AdSegmentCache.has(targetNoQ) || AdSegmentCache.has(fullUri) || AdSegmentCache.has(fullNoQ)));
+                    if (!isKnownAdMap) {
+                        if (isAbsoluteTarget) {
+                            LiveInitMapCache.add(targetUri);
+                            LiveInitMapCache.add(targetNoQ);
+                        }
+                        LiveInitMapCache.add(fullUri);
+                        LiveInitMapCache.add(fullNoQ);
+                    }
                 }
             }
             if (hasCodecMap) {
@@ -3221,6 +3732,11 @@
             if (hasChannelMap) {
                 while (SegmentChannelByUrl.size > 600) {
                     SegmentChannelByUrl.delete(SegmentChannelByUrl.keys().next().value);
+                }
+            }
+            if (canRegisterLiveMaps) {
+                while (LiveInitMapCache.size > 400) {
+                    LiveInitMapCache.delete(LiveInitMapCache.values().next().value);
                 }
             }
         };
@@ -3237,6 +3753,7 @@
             delete streamInfo._lastMapVariantKey;
             delete streamInfo._lastNativeMapVariantKey;
             if (streamInfo.variantStates) streamInfo.variantStates.clear();
+            if (streamInfo.sourceBoundaries) streamInfo.sourceBoundaries.clear();
         }
         if (!streamInfo.variantStates) streamInfo.variantStates = new Map();
         let variantState = streamInfo.variantStates.get(variantBaseUrl);
@@ -3247,18 +3764,169 @@
                 nativeSourceMapTag: (!streamInfo._lastNativeMapVariantKey || streamInfo._lastNativeMapVariantKey === variantBaseUrl) ? (streamInfo.nativeSourceMapTag || null) : null,
                 lastLiveKeyTag: canInheritFlat ? (streamInfo.lastLiveKeyTag || null) : null,
                 activeBackupPlayerType: canInheritFlat ? (streamInfo.ActiveBackupPlayerType || null) : null,
-                hasStartedLive: Boolean(streamInfo.hasStartedLive),
+                hasStartedLive: canInheritFlat ? Boolean(streamInfo.hasStartedLive) : false,
+                isMidroll: canInheritFlat ? Boolean(streamInfo.IsMidroll) : false,
                 prerollOnlyPollCount: canInheritFlat ? (streamInfo.prerollOnlyPollCount || 0) : 0,
                 lastRemovedLeadingCount: canInheritFlat ? (streamInfo.lastRemovedLeadingCount || 0) : 0,
-                lastSegmentType: canInheritFlat ? (streamInfo.lastSegmentType || null) : null
+                lastSegmentType: canInheritFlat ? (streamInfo.lastSegmentType || null) : null,
+                syntheticDiscSeqs: new Set(),
+                slidOutSyntheticDiscOffset: 0,
+                lastOutMediaSeq: -1,
+                lastOutDiscSeq: -1,
+                lastOutMaxDsn: -1,
+                hasObservedNativeDiscontinuity: false
             };
             streamInfo.variantStates.set(variantBaseUrl, variantState);
             while (streamInfo.variantStates.size > 20) {
                 streamInfo.variantStates.delete(streamInfo.variantStates.keys().next().value);
             }
         }
+        const detectPlaylistRollType = (playlistBody) => {
+            if (!playlistBody || typeof playlistBody !== 'string') return null;
+            let lastRollType = null;
+            const rollRegex = /X-TV-TWITCH-AD-ROLL-TYPE=(?:"([^"]+)"|([^,\s]+))/gi;
+            let rollMatch;
+            while ((rollMatch = rollRegex.exec(playlistBody)) !== null) {
+                const rawVal = (rollMatch[1] || rollMatch[2] || '').toUpperCase();
+                if (rawVal.includes('PREROLL')) lastRollType = 'PREROLL';
+                else if (rawVal.includes('MIDROLL')) lastRollType = 'MIDROLL';
+            }
+            if (lastRollType) return lastRollType;
+            if (
+                playlistBody.includes('"MIDROLL"') ||
+                playlistBody.includes('"midroll"') ||
+                /ID="[^"]*midroll[^"]*"/i.test(playlistBody) ||
+                /CLASS="[^"]*midroll[^"]*"/i.test(playlistBody)
+            ) {
+                return 'MIDROLL';
+            }
+            if (
+                playlistBody.includes('"PREROLL"') ||
+                playlistBody.includes('"preroll"') ||
+                /ID="[^"]*preroll[^"]*"/i.test(playlistBody) ||
+                /CLASS="[^"]*preroll[^"]*"/i.test(playlistBody)
+            ) {
+                return 'PREROLL';
+            }
+            return null;
+        };
+        const applyPersistentSyntheticDiscontinuity = (playlistBody, vState, transitionedFromAd = false) => {
+            if (!playlistBody || !vState) return playlistBody;
+            const hasTrackedSeqs = Boolean(vState.syntheticDiscSeqs && vState.syntheticDiscSeqs.size > 0);
+            const hasOffset = typeof vState.slidOutSyntheticDiscOffset === 'number' && vState.slidOutSyntheticDiscOffset > 0;
+            const hasDiscFloor = (typeof vState.lastOutDiscSeq === 'number' && vState.lastOutDiscSeq > 0) ||
+                (typeof vState.lastOutMaxDsn === 'number' && vState.lastOutMaxDsn > 0);
+            if (!hasTrackedSeqs && !hasOffset && !hasDiscFloor && !transitionedFromAd) return playlistBody;
+
+            const lines = playlistBody.replaceAll('\r', '').split('\n');
+            const mediaSeqIdx = lines.findIndex(l => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+            let rawMediaSeq = 0;
+            if (mediaSeqIdx !== -1) {
+                const parsedMediaSeq = parseInt(lines[mediaSeqIdx].split(':')[1], 10);
+                if (isNaN(parsedMediaSeq) || parsedMediaSeq < 0) return playlistBody;
+                rawMediaSeq = parsedMediaSeq;
+            }
+
+            const initialDiscSeqIdx = lines.findIndex(l => l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+            let rawDiscSeq = 0;
+            if (initialDiscSeqIdx !== -1) {
+                const parsedDisc = parseInt(lines[initialDiscSeqIdx].split(':')[1], 10);
+                if (!isNaN(parsedDisc) && parsedDisc >= 0) rawDiscSeq = parsedDisc;
+            }
+
+            const prevMaxDsn = Math.max(
+                typeof vState.lastOutDiscSeq === 'number' && vState.lastOutDiscSeq >= 0 ? vState.lastOutDiscSeq : 0,
+                typeof vState.lastOutMaxDsn === 'number' && vState.lastOutMaxDsn >= 0 ? vState.lastOutMaxDsn : 0
+            );
+            if (typeof vState.lastOutMediaSeq === 'number' && vState.lastOutMediaSeq >= 0 && rawMediaSeq < vState.lastOutMediaSeq) {
+                if (vState.syntheticDiscSeqs) vState.syntheticDiscSeqs.clear();
+                vState.slidOutSyntheticDiscOffset = Math.max(0, prevMaxDsn - rawDiscSeq);
+                vState.hasObservedNativeDiscontinuity = false;
+            }
+            if (transitionedFromAd && (rawDiscSeq + (vState.slidOutSyntheticDiscOffset || 0)) <= prevMaxDsn) {
+                if (!vState.syntheticDiscSeqs) vState.syntheticDiscSeqs = new Set();
+                vState.syntheticDiscSeqs.add(rawMediaSeq);
+            }
+
+            if (vState.syntheticDiscSeqs && vState.syntheticDiscSeqs.size > 0) {
+                const segInsertIndices = [];
+                let prevSegEnd = -1;
+                for (let idx = 0; idx < lines.length; idx++) {
+                    const trimmed = lines[idx].trim();
+                    if (!trimmed) continue;
+                    if (!trimmed.startsWith('#')) {
+                        prevSegEnd = idx;
+                        continue;
+                    }
+                    if (!trimmed.startsWith('#EXTINF:')) continue;
+                    let start = idx;
+                    while (start > prevSegEnd + 1 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DATERANGE:|BITRATE:|PART:|GAP$|DISCONTINUITY$)/.test(lines[start - 1].trim())) start--;
+                    let end = idx + 1;
+                    while (end < lines.length && (!lines[end].trim() || lines[end].trim().startsWith('#'))) end++;
+                    if (end < lines.length) {
+                        segInsertIndices.push({ start, scanStart: prevSegEnd + 1, extinfIdx: idx, end });
+                    }
+                }
+                for (let segIdx = segInsertIndices.length - 1; segIdx >= 0; segIdx--) {
+                    const segSeq = rawMediaSeq + segIdx;
+                    if (vState.syntheticDiscSeqs.has(segSeq)) {
+                        const info = segInsertIndices[segIdx];
+                        const hasDisc = lines.slice(info.scanStart, info.end).some(l => l.trim() === '#EXT-X-DISCONTINUITY');
+                        if (!hasDisc) {
+                            lines.splice(info.start, 0, '#EXT-X-DISCONTINUITY');
+                        } else {
+                            vState.syntheticDiscSeqs.delete(segSeq);
+                        }
+                    }
+                }
+                for (const trackedSeq of Array.from(vState.syntheticDiscSeqs)) {
+                    if (trackedSeq < rawMediaSeq) {
+                        vState.syntheticDiscSeqs.delete(trackedSeq);
+                        vState.slidOutSyntheticDiscOffset = (vState.slidOutSyntheticDiscOffset || 0) + 1;
+                    }
+                }
+            }
+            vState.lastOutMediaSeq = rawMediaSeq;
+
+            let delta = vState.slidOutSyntheticDiscOffset || 0;
+            if (typeof vState.lastOutDiscSeq === 'number' && vState.lastOutDiscSeq >= 0 && (rawDiscSeq + delta) < vState.lastOutDiscSeq) {
+                const deficit = vState.lastOutDiscSeq - (rawDiscSeq + delta);
+                delta += deficit;
+                vState.slidOutSyntheticDiscOffset = delta;
+            }
+            if (delta > 0) {
+                const discSeqIdx = lines.findIndex(l => l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+                if (discSeqIdx !== -1) {
+                    lines[discSeqIdx] = `#EXT-X-DISCONTINUITY-SEQUENCE:${rawDiscSeq + delta}`;
+                } else {
+                    const newMediaSeqIdx = lines.findIndex(l => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+                    if (newMediaSeqIdx !== -1) {
+                        lines.splice(newMediaSeqIdx + 1, 0, `#EXT-X-DISCONTINUITY-SEQUENCE:${rawDiscSeq + delta}`);
+                    } else {
+                        const extm3uIdx = lines.findIndex(l => l.startsWith('#EXTM3U'));
+                        lines.splice(extm3uIdx !== -1 ? extm3uIdx + 1 : 0, 0, `#EXT-X-DISCONTINUITY-SEQUENCE:${rawDiscSeq + delta}`);
+                    }
+                }
+            }
+            let inlineDiscCount = 0;
+            for (let idx = 0; idx < lines.length; idx++) {
+                if (lines[idx].trim() === '#EXT-X-DISCONTINUITY') inlineDiscCount++;
+            }
+            vState.lastOutDiscSeq = rawDiscSeq + delta;
+            vState.lastOutMaxDsn = rawDiscSeq + delta + inlineDiscCount;
+            return lines.join('\n');
+        };
         const previousBackupPlayerType = variantState.activeBackupPlayerType;
         const setVariantBackupPlayerType = (val) => {
+            if (variantState.activeBackupPlayerType !== val) {
+                if (variantState.syntheticDiscSeqs) variantState.syntheticDiscSeqs.clear();
+                variantState.slidOutSyntheticDiscOffset = 0;
+                variantState.lastOutMediaSeq = -1;
+                variantState.lastOutDiscSeq = -1;
+                variantState.lastOutMaxDsn = -1;
+                variantState.lastSegmentType = null;
+                variantState.hasObservedNativeDiscontinuity = false;
+            }
             variantState.activeBackupPlayerType = val;
             streamInfo.ActiveBackupPlayerType = val;
         };
@@ -3286,25 +3954,32 @@
         if (retainedBackup) {
             streamInfo.IsShowingAd = false;
             streamInfo.IsStrippingAdSegments = false;
+            variantState.isMidroll = false;
             streamInfo.IsMidroll = false;
             streamInfo.NumStrippedAdSegments = 0;
+            variantState.lastSegmentType = 'live';
+            streamInfo.lastSegmentType = 'live';
             streamInfo.RequestedAds?.clear();
         }
 
         const wasShowingAd = Boolean(streamInfo.IsShowingAd);
         if (haveAdTags || hasPendingDiscontinuities || retainedBackup) {
             if (haveAdTags) {
-                streamInfo.IsMidroll = Boolean(
-                    streamInfo.IsMidroll ||
-                    streamInfo.hasStartedLive ||
+                const playlistRollType = detectPlaylistRollType(textStr);
+                const isExplicitPreroll = playlistRollType === 'PREROLL';
+                const isExplicitMidroll = playlistRollType === 'MIDROLL';
+                const variantIsMidroll = !isExplicitPreroll && Boolean(
+                    variantState.isMidroll ||
                     variantState.hasStartedLive ||
-                    textStr.includes('"MIDROLL"') ||
-                    textStr.includes('"midroll"')
+                    isExplicitMidroll
                 );
+                variantState.isMidroll = variantIsMidroll;
+                streamInfo.IsMidroll = variantIsMidroll;
                 if (!streamInfo.IsShowingAd) {
                     streamInfo.IsShowingAd = true;
                     postMessage({
                         key: 'UpdateAdBlockBanner',
+                        channel: streamInfo.ChannelName || '',
                         isMidroll: streamInfo.IsMidroll,
                         hasAds: streamInfo.IsShowingAd,
                         isStrippingAdSegments: false
@@ -3315,6 +3990,7 @@
                 streamInfo.IsShowingAd = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
+                variantState.isMidroll = false;
                 streamInfo.IsMidroll = false;
                 streamInfo.allBackupsAdvertisingUntil = 0;
                 if (streamInfo.RequestedAds && typeof streamInfo.RequestedAds.clear === 'function') {
@@ -3347,8 +4023,8 @@
                 }
                 const backupPromise = Promise.resolve().then(() => fetchBackupPlaylist(streamInfo, url, realFetch)).catch(() => null);
                 const syncCapMs = ((variantState.hasStartedLive || wasShowingAd) && !hasCachedBackup &&
-                    typeof BackupSearchDurationMs !== 'undefined' && BackupSearchDurationMs > 1200)
-                    ? 1200 : 0;
+                    typeof BackupSearchDurationMs !== 'undefined' && BackupSearchDurationMs > 1500)
+                    ? 1500 : 0;
                 if (!syncCapMs) {
                     return await backupPromise;
                 }
@@ -3389,6 +4065,7 @@
             streamInfo.IsShowingAd = false;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
+            variantState.isMidroll = false;
             streamInfo.IsMidroll = false;
             if (streamInfo.RequestedAds && typeof streamInfo.RequestedAds.clear === 'function') {
                 streamInfo.RequestedAds.clear();
@@ -3399,6 +4076,13 @@
         if (!haveAdTags && !retainedBackup) {
             setVariantBackupPlayerType(null);
             if (!isVod && textStr.includes('#EXTINF:')) {
+                const transitionedFromAdOnSameSource = (previousBackupPlayerType === variantState.activeBackupPlayerType) &&
+                    variantState.lastSegmentType === 'ad';
+                if (!hasPendingDiscontinuities) {
+                    textStr = applyPersistentSyntheticDiscontinuity(textStr, variantState, transitionedFromAdOnSameSource);
+                }
+                variantState.lastSegmentType = 'live';
+                streamInfo.lastSegmentType = 'live';
                 variantState.hasStartedLive = true;
                 streamInfo.hasStartedLive = true;
                 variantState.prerollOnlyPollCount = 0;
@@ -3407,6 +4091,7 @@
         }
         postMessage({
             key: 'UpdateAdBlockBanner',
+            channel: streamInfo.ChannelName || '',
             isMidroll: streamInfo.IsMidroll,
             hasAds: streamInfo.IsShowingAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -3415,7 +4100,11 @@
         textStr = stabilizeSourceBoundary(textStr, url, streamInfo,
             previousBackupPlayerType !== variantState.activeBackupPlayerType);
         const result = markAdGaps(textStr, url);
-        registerPlaylistSegmentCodecs(result, activeCodecs);
+        registerPlaylistSegmentCodecs(
+            result,
+            activeCodecs,
+            (!haveAdTags && !streamInfo.IsShowingAd) || Boolean(variantState.activeBackupPlayerType && !streamInfo.IsStrippingAdSegments)
+        );
         recordPlaylistTransition(streamInfo, url, originalPlaylist, result);
         const diagnosticEvent = variantState.activeBackupPlayerType ? 'backup-active' : (haveAdTags || streamInfo.IsShowingAd ? 'ad-gap' : 'playlist-clean');
         if (streamInfo.lastDiagnosticEvent !== diagnosticEvent) {
@@ -3446,46 +4135,91 @@
         const sequence = sequenceLine ? Number(sequenceLine.split(':')[1]) : 0;
         if (!Number.isSafeInteger(sequence) || sequence < 0) return playlist;
         const segments = [];
+        let prevSegEnd = -1;
         for (let i = 0; i < lines.length; i++) {
-            if (!lines[i].startsWith('#EXTINF:')) continue;
+            const trimmed = lines[i].trim();
+            if (!trimmed.startsWith('#EXTINF:')) continue;
             let start = i;
-            while (start > 0 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DISCONTINUITY$)/.test(lines[start - 1])) start--;
+            while (start > prevSegEnd + 1 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DATERANGE:|BITRATE:|PART:|GAP$|DISCONTINUITY$)/.test(lines[start - 1].trim())) start--;
             let end = i + 1;
-            while (end < lines.length && (!lines[end].trim() || lines[end].startsWith('#'))) end++;
-            if (end < lines.length) segments.push({start, end, sequence:sequence + segments.length});
+            while (end < lines.length && (!lines[end].trim() || lines[end].trim().startsWith('#'))) end++;
+            if (end < lines.length) {
+                segments.push({start, scanStart: prevSegEnd + 1, end, sequence:sequence + segments.length});
+                prevSegEnd = end;
+            }
         }
         if (!segments.length) return playlist;
         const key = playlistUrl.split('?')[0];
         const variantState = streamInfo.variantStates ? streamInfo.variantStates.get(key) : null;
         const source = (variantState ? variantState.activeBackupPlayerType : streamInfo.ActiveBackupPlayerType) || 'original';
+        const discSeqIdxInitial = lines.findIndex(line => line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+        const parsedNativeDisc = discSeqIdxInitial < 0 ? 0 : Number(lines[discSeqIdxInitial].split(':')[1]);
+        const nativeDiscSeq = (Number.isSafeInteger(parsedNativeDisc) && parsedNativeDisc >= 0) ? parsedNativeDisc : 0;
+        const applyDiscSeqHeader = (targetLines, value) => {
+            const tag = '#EXT-X-DISCONTINUITY-SEQUENCE:' + value;
+            const idx = targetLines.findIndex(line => line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+            if (idx >= 0) {
+                targetLines[idx] = tag;
+            } else {
+                const mediaIdx = targetLines.findIndex(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+                targetLines.splice(mediaIdx >= 0 ? mediaIdx + 1 : 1, 0, tag);
+            }
+        };
         if (!streamInfo.sourceBoundaries) streamInfo.sourceBoundaries = new Map();
-        let state = streamInfo.sourceBoundaries.get(key);
+        const prevState = streamInfo.sourceBoundaries.get(key);
+        let state = prevState;
         const switched = state ? state.source !== source : sourceChanged;
         if (!state || switched) {
             const first = segments[0];
-            const hasBoundary = lines.slice(first.start, first.end).includes('#EXT-X-DISCONTINUITY');
-            state = {source, sequence:first.sequence, added:switched && !hasBoundary};
+            const hasBoundary = lines.slice(first.scanStart, first.end).some(l => l.trim() === '#EXT-X-DISCONTINUITY');
+            const prevFloor = (switched && prevState)
+                ? Math.max(
+                    typeof prevState.lastOutputDiscSeq === 'number' && prevState.lastOutputDiscSeq >= 0 ? prevState.lastOutputDiscSeq : 0,
+                    typeof prevState.lastOutputMaxDsn === 'number' && prevState.lastOutputMaxDsn >= 0 ? prevState.lastOutputMaxDsn : 0
+                )
+                : 0;
+            state = {
+                source,
+                sequence: first.sequence,
+                added: switched && !hasBoundary,
+                discSeqOffset: Math.max(0, prevFloor - nativeDiscSeq),
+                lastOutputDiscSeq: (switched && prevState && typeof prevState.lastOutputDiscSeq === 'number') ? prevState.lastOutputDiscSeq : -1,
+                lastOutputMaxDsn: (switched && prevState && typeof prevState.lastOutputMaxDsn === 'number') ? prevState.lastOutputMaxDsn : -1
+            };
             streamInfo.sourceBoundaries.set(key, state);
             while (streamInfo.sourceBoundaries.size > 20) streamInfo.sourceBoundaries.delete(streamInfo.sourceBoundaries.keys().next().value);
         }
+        if (typeof state.discSeqOffset !== 'number') state.discSeqOffset = 0;
         if (state.added) {
             const boundary = segments.find(segment => segment.sequence === state.sequence);
             if (boundary) {
-                if (!lines.slice(boundary.start, boundary.end).includes('#EXT-X-DISCONTINUITY')) {
+                if (!lines.slice(boundary.scanStart, boundary.end).some(l => l.trim() === '#EXT-X-DISCONTINUITY')) {
                     lines.splice(boundary.start, 0, '#EXT-X-DISCONTINUITY');
+                } else {
+                    state.added = false;
                 }
-            } else if (sequence > state.sequence) {
-                // Keep the discontinuity number of retained segments stable once the
-                // locally added boundary slides out of this source's live window.
-                const index = lines.findIndex(line => line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
-                const nativeSequence = index < 0 ? 0 : Number(lines[index].split(':')[1]);
-                if (Number.isSafeInteger(nativeSequence) && nativeSequence >= 0) {
-                    const tag = '#EXT-X-DISCONTINUITY-SEQUENCE:' + (nativeSequence + 1);
-                    if (index < 0) lines.splice(1, 0, tag);
-                    else lines[index] = tag;
-                }
+            } else {
+                // Whether the boundary slid out forward (sequence > state.sequence) or the
+                // same source rolled back past it (sequence < state.sequence), fold the
+                // synthetic discontinuity permanently into discSeqOffset so DSN never drops.
+                state.discSeqOffset += 1;
+                state.added = false;
             }
         }
+        let outDiscSeq = nativeDiscSeq + state.discSeqOffset;
+        if (typeof state.lastOutputDiscSeq === 'number' && state.lastOutputDiscSeq >= 0 && outDiscSeq < state.lastOutputDiscSeq) {
+            state.discSeqOffset += (state.lastOutputDiscSeq - outDiscSeq);
+            outDiscSeq = state.lastOutputDiscSeq;
+        }
+        if (state.discSeqOffset > 0) {
+            applyDiscSeqHeader(lines, outDiscSeq);
+        }
+        let inlineDiscCount = 0;
+        for (let idx = 0; idx < lines.length; idx++) {
+            if (lines[idx].trim() === '#EXT-X-DISCONTINUITY') inlineDiscCount++;
+        }
+        state.lastOutputDiscSeq = outDiscSeq;
+        state.lastOutputMaxDsn = outDiscSeq + inlineDiscCount;
 
         // For fMP4 (CMAF) streams: couple #EXT-X-MAP with #EXT-X-DISCONTINUITY to avoid Error #3000 MSE decoder crashes
         const isFmp4 = lines.some(l => l.includes('.mp4') || l.includes('.m4s') || l.startsWith('#EXT-X-MAP'));
@@ -3545,15 +4279,18 @@
             }
 
             for (let i = 0; i < lines.length; i++) {
-                if (lines[i] === '#EXT-X-DISCONTINUITY') {
+                if (lines[i].trim() === '#EXT-X-DISCONTINUITY') {
                     let j = i + 1;
                     let hasMap = false;
-                    while (j < lines.length && lines[j].startsWith('#')) {
-                        if (lines[j].startsWith('#EXT-X-MAP')) {
+                    while (j < lines.length) {
+                        const tLine = lines[j].trim();
+                        if (!tLine) { j++; continue; }
+                        if (!tLine.startsWith('#')) break;
+                        if (tLine.startsWith('#EXT-X-MAP')) {
                             hasMap = true;
                             break;
                         }
-                        if (lines[j].startsWith('#EXTINF:')) break;
+                        if (tLine.startsWith('#EXTINF:')) break;
                         j++;
                     }
                     // Never inject a live #EXT-X-MAP onto an ad segment (prevents cross-codec/cross-init #4000 errors)
@@ -3730,7 +4467,7 @@
             const searchStartTime = Date.now();
             const MAX_SEARCH_DURATION_MS = (typeof BackupSearchDurationMs !== 'undefined') ? BackupSearchDurationMs : 250;
             const perRequestTimeout = (typeof BackupSearchDurationMs !== 'undefined')
-                ? (BackupSearchDurationMs <= 250 ? BackupSearchDurationMs : Math.min(1200, BackupSearchDurationMs))
+                ? (BackupSearchDurationMs <= 250 ? BackupSearchDurationMs : Math.min(2000, BackupSearchDurationMs))
                 : 250;
             const cached = streamInfo.backupVariants.get(renditionKey);
             if (cached && (retainOnly || Date.now() < cached.expires)) {
@@ -3792,6 +4529,34 @@
                 codecs:/^[a-zA-Z0-9., -]{1,150}$/.test(codecs || '') ? codecs : null
             });
 
+            const fetchProfileAccessToken = async (channelName, playerType, platform, anonymous, signal) => {
+                const parseTokenFromResp = async (resp) => {
+                    if (!resp || !resp.ok) return { ok: false, status: resp ? resp.status : 0, token: null };
+                    let tokenData = null;
+                    try {
+                        const tokenText = await resp.text();
+                        if (tokenText && tokenText.trim()) tokenData = JSON.parse(tokenText);
+                    } catch (e) {}
+                    const tok = tokenData?.data?.streamPlaybackAccessToken;
+                    return { ok: Boolean(tok?.value && tok?.signature), status: resp.status, token: tok || null };
+                };
+                // Align with fetchProactiveCleanUsher / fetchHighResAuthMaster:
+                // anonymous probes omit Client-Integrity first and fall back to sending it on failure;
+                // authenticated probes send Client-Integrity first and retry omitting it if stale/rejected.
+                const primaryOmitIntegrity = Boolean(anonymous);
+                let tokenResponse = primaryOmitIntegrity
+                    ? await getAccessToken(channelName, playerType, signal, true, platform, true)
+                    : ((platform === 'web')
+                        ? await getAccessToken(channelName, playerType, signal, false)
+                        : await getAccessToken(channelName, playerType, signal, false, platform));
+                let parsedTok = await parseTokenFromResp(tokenResponse);
+                if (!parsedTok.ok && typeof ClientIntegrityHeader !== 'undefined' && ClientIntegrityHeader && !signal?.aborted) {
+                    tokenResponse = await getAccessToken(channelName, playerType, signal, anonymous, platform, !primaryOmitIntegrity);
+                    parsedTok = await parseTokenFromResp(tokenResponse);
+                }
+                return { tokenResponse, parsedTok };
+            };
+
             const probeProfile = async (profile, parentSignal, issueReporter) => {
                 const { playerType, platform, anonymous } = profile;
                 const remainingMs = searchStartTime + MAX_SEARCH_DURATION_MS - Date.now();
@@ -3811,24 +4576,7 @@
                 const timeoutMs = (remainingMs >= perRequestTimeout - 20) ? perRequestTimeout : Math.max(50, remainingMs);
                 const timeout = setTimeout(() => controller.abort(), timeoutMs);
                 try {
-                    const parseTokenFromResp = async (resp) => {
-                        if (!resp || !resp.ok) return { ok: false, status: resp ? resp.status : 0, token: null };
-                        let tokenData = null;
-                        try {
-                            const tokenText = await resp.text();
-                            if (tokenText && tokenText.trim()) tokenData = JSON.parse(tokenText);
-                        } catch (e) {}
-                        const tok = tokenData?.data?.streamPlaybackAccessToken;
-                        return { ok: Boolean(tok?.value && tok?.signature), status: resp.status, token: tok || null };
-                    };
-                    let tokenResponse = (platform === 'web')
-                        ? await getAccessToken(streamInfo.ChannelName, playerType, controller.signal, anonymous)
-                        : await getAccessToken(streamInfo.ChannelName, playerType, controller.signal, anonymous, platform);
-                    let parsedTok = await parseTokenFromResp(tokenResponse);
-                    if (!parsedTok.ok && anonymous && typeof ClientIntegrityHeader !== 'undefined' && ClientIntegrityHeader && !controller.signal.aborted) {
-                        tokenResponse = await getAccessToken(streamInfo.ChannelName, playerType, controller.signal, true, platform, true);
-                        parsedTok = await parseTokenFromResp(tokenResponse);
-                    }
+                    const { tokenResponse, parsedTok } = await fetchProfileAccessToken(streamInfo.ChannelName, playerType, platform, anonymous, controller.signal);
                     if (!tokenResponse?.ok && !parsedTok.ok) {
                         issueReporter('token-http-' + (parsedTok.status || 0));
                         return null;
@@ -3973,9 +4721,10 @@
                 if (primaryResult) return primaryResult;
                 const remainingProfiles = profiles.slice(1);
                 const waveSize = (candidateTypes.length > 3) ? 4 : 1;
+                const minWaveBudgetMs = MAX_SEARCH_DURATION_MS >= 1000 ? 350 : 50;
                 for (let idx = 0; idx < remainingProfiles.length; idx += waveSize) {
                     const remainingMs = searchStartTime + MAX_SEARCH_DURATION_MS - Date.now();
-                    if (remainingMs < 50) break;
+                    if (remainingMs < minWaveBudgetMs) break;
                     const batch = remainingProfiles.slice(idx, idx + waveSize);
                     const batchResult = (batch.length === 1)
                         ? await probeProfile(batch[0], null, reportIssue)
@@ -4220,7 +4969,7 @@
                 if (!budgets.has(key)) {
                     // Bound state when navigating through many different channels.
                     if (budgets.size >= 20) budgets.delete(budgets.keys().next().value);
-                    budgets.set(key, {key, channel, route:snapshot.route, attempt:0, next:now() + delays[0], position:snapshot.position});
+                    budgets.set(key, {key, channel, route:snapshot.route, attempt:0, next:now() + delays[0], position:snapshot.position, lastSyntheticAdvanceAt:0});
                 }
                 pending = budgets.get(key);
             },
@@ -4234,15 +4983,28 @@
                     pending = null;
                     return;
                 }
-                if (snapshot.readyState >= 2 && snapshot.position > pending.position && !snapshot.paused) {
-                    report('ad-recovery-playing');
-                    budgets.delete(pending.key);
-                    pending = null;
-                    return;
+                if (snapshot.syntheticMedia) {
+                    if (snapshot.position > pending.position) {
+                        pending.position = snapshot.position;
+                        if (snapshot.readyState >= 2 && !snapshot.paused) {
+                            pending.lastSyntheticAdvanceAt = now();
+                        }
+                    }
+                } else if (snapshot.readyState >= 2 && !snapshot.paused) {
+                    if (snapshot.position > pending.position) {
+                        report('ad-recovery-playing');
+                        budgets.delete(pending.key);
+                        pending = null;
+                        return;
+                    }
+                    if (snapshot.position < pending.position) {
+                        pending.position = snapshot.position;
+                    }
                 }
                 // Do not restart a paused, buffered video or interfere with DVR playback.
                 if (snapshot.dvr || snapshot.seeking || snapshot.readyState >= 2 || !['Idle', 'Error', 'Buffering'].includes(snapshot.state)) return;
                 if (pending.attempt >= delays.length || now() < pending.next) return;
+                if (snapshot.state !== 'Error' && pending.lastSyntheticAdvanceAt > 0 && now() - pending.lastSyntheticAdvanceAt < 5000) return;
                 pending.attempt++;
                 pending.next = now() + (delays[pending.attempt] || delays[delays.length - 1]);
                 try { reload(); report('ad-recovery-retry-' + pending.attempt); }
@@ -4268,23 +5030,30 @@
             return {channel, route:window.location.pathname, enabled:AdBlockEnabled,
                 live:current.state?.props?.content?.type === 'live', state:player.getState?.(),
                 position:video.currentTime, readyState:video.readyState, paused:video.paused, seeking:video.seeking,
+                syntheticMedia:Boolean(isActivelyStrippingAds || (isServingNeutralMedia && (!neutralMediaChannel || neutralMediaChannel === channel.toLowerCase()))),
                 dvr:!!document.querySelector('#dvr-vod-overlay')};
         },
         reload: () => {
             const current = getPlayerAndState();
             if (!current?.player) throw new Error('Player unavailable');
-            postTwitchWorkerMessage('TriggeredPlayerReload');
-            const video = current.player.getHTMLVideoElement?.();
-            if (video) {
-                if (video.paused && !current.player.isPaused?.()) {
-                    current.player.play?.();
-                } else if (video.buffered && video.buffered.length > 0) {
-                    const liveEdge = video.buffered.end(video.buffered.length - 1);
-                    if (video.currentTime < liveEdge - 4) {
-                        video.currentTime = Math.max(0, liveEdge - 1);
+            postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: false });
+            try {
+                const video = current.player.getHTMLVideoElement?.();
+                if (video && video.buffered && video.buffered.length > 0) {
+                    const lastIdx = video.buffered.length - 1;
+                    const latestStart = typeof video.buffered.start === 'function' ? video.buffered.start(lastIdx) : 0;
+                    const liveEdge = video.buffered.end(lastIdx);
+                    const curTime = video.currentTime || 0;
+                    if (Number.isFinite(latestStart) && Number.isFinite(liveEdge) && Number.isFinite(curTime) &&
+                        liveEdge > latestStart && (curTime < latestStart - 0.05 || curTime > liveEdge + 0.5 || curTime < liveEdge - 4)) {
+                        video.currentTime = (typeof computeLiveBufferTarget === 'function')
+                            ? computeLiveBufferTarget(latestStart, liveEdge, 1.5)
+                            : ((liveEdge - latestStart) > 0.2
+                                ? Math.min(liveEdge - 0.05, Math.max(latestStart + 0.1, liveEdge - 1.5))
+                                : latestStart);
                     }
                 }
-            }
+            } catch {}
             if (typeof current.player.play === 'function') {
                 current.player.play();
             }
@@ -4309,20 +5078,43 @@
         if (playerState.props?.content?.type !== 'live' || !video || video.seeking || video.paused || player.isPaused() || player.core?.paused) {
             return;
         }
-        if (isPausePlay && !video.paused && video.readyState >= 3 && (!video.buffered || video.buffered.length <= 1)) {
+        const readLatestRange = (targetVideo) => {
+            try {
+                if (!targetVideo || !targetVideo.buffered || targetVideo.buffered.length === 0) return null;
+                const lastIdx = targetVideo.buffered.length - 1;
+                const latestStart = typeof targetVideo.buffered.start === 'function' ? targetVideo.buffered.start(lastIdx) : 0;
+                const liveEdge = targetVideo.buffered.end(lastIdx);
+                const curTime = targetVideo.currentTime || 0;
+                if (!Number.isFinite(latestStart) || !Number.isFinite(liveEdge) || !Number.isFinite(curTime)) return null;
+                return { latestStart, liveEdge, curTime };
+            } catch {
+                return null;
+            }
+        };
+        const latestRange = readLatestRange(video);
+        const isStrandedOutsideBuffer = Boolean(
+            latestRange && latestRange.liveEdge > latestRange.latestStart &&
+            (latestRange.curTime < latestRange.latestStart - 0.05 || latestRange.curTime > latestRange.liveEdge + 0.5)
+        );
+        if (isPausePlay && !video.paused && video.readyState >= 3 && (!video.buffered || video.buffered.length <= 1) && !isStrandedOutsideBuffer) {
             return;
         }
         playerBufferState.lastFixTime = Date.now();
         playerBufferState.numSame = 0;
-        if (isPausePlay) {
-            if (video.buffered && video.buffered.length > 0) {
-                const lastIdx = video.buffered.length - 1;
-                const latestStart = video.buffered.start(lastIdx);
-                const liveEdge = video.buffered.end(lastIdx);
-                if (video.currentTime < latestStart || (liveEdge - video.currentTime) > 2.2) {
-                    video.currentTime = Math.max(latestStart + 0.08, liveEdge - 1.5);
-                }
+        const seekVideoIntoLiveBuffer = (targetVideo, lagThreshold, edgeMargin) => {
+            const range = readLatestRange(targetVideo);
+            if (!range) return;
+            const { latestStart, liveEdge, curTime } = range;
+            if (liveEdge > latestStart && (curTime < latestStart - 0.05 || curTime > liveEdge + 0.5 || (liveEdge - curTime) > lagThreshold)) {
+                targetVideo.currentTime = (typeof computeLiveBufferTarget === 'function')
+                    ? computeLiveBufferTarget(latestStart, liveEdge, edgeMargin)
+                    : ((liveEdge - latestStart) > 0.2
+                        ? Math.min(liveEdge - 0.05, Math.max(latestStart + 0.08, liveEdge - edgeMargin))
+                        : latestStart);
             }
+        };
+        if (isPausePlay) {
+            seekVideoIntoLiveBuffer(video, 2.2, 1.5);
             return;
         }
         if (isReload) {
@@ -4331,16 +5123,11 @@
                 return;
             }
             lastTwitchPlayerReloadTime = now;
-            postTwitchWorkerMessage('TriggeredPlayerReload');
+            postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: false });
             if (typeof playerState.setSrc === 'function') {
                 playerState.setSrc({ isNewMediaPlayerInstance: false, refreshAccessToken: true });
             }
-            if (video && video.buffered && video.buffered.length > 0) {
-                const liveEdge = video.buffered.end(video.buffered.length - 1);
-                if (video.currentTime < liveEdge - 4) {
-                    video.currentTime = Math.max(0, liveEdge - 1);
-                }
-            }
+            seekVideoIntoLiveBuffer(video, 4.0, 1.5);
             if (typeof player.play === 'function') {
                 player.play();
             }
@@ -4373,9 +5160,19 @@
                                 if (fileName?.endsWith('.m3u8')) {
                                     const channelName = fileName.slice(0, -5);
                                     if (playerBufferState.channelName !== channelName) {
+                                        const hadPreviousChannel = playerBufferState.channelName !== null;
                                         playerBufferState.channelName = channelName;
                                         playerBufferState.hasStreamStarted = false;
                                         playerBufferState.numSame = 0;
+                                        if (hadPreviousChannel) {
+                                            if (typeof isActivelyStrippingAds !== 'undefined') isActivelyStrippingAds = false;
+                                            if (typeof adStrippingChannel !== 'undefined') adStrippingChannel = '';
+                                            if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                                            if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = false;
+                                            if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                                            if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = '';
+                                            if (typeof resetPostAdContiguousHealState === 'function') resetPostAdContiguousHealState();
+                                        }
                                     }
                                 }
                             }
@@ -4430,6 +5227,49 @@
     }
 
     let lastLiveGapHealTime = 0;
+    let lastContiguousPostAdHealTime = 0;
+    let postAdContiguousHealCount = 0;
+    let lastContiguousHealWasNeutral = false;
+    function resetPostAdContiguousHealState() {
+        lastContiguousPostAdHealTime = 0;
+        postAdContiguousHealCount = 0;
+        lastContiguousHealWasNeutral = false;
+    }
+
+    function readLatestBufferedRange(video) {
+        try {
+            if (!video || !video.buffered || video.buffered.length === 0) return null;
+            const lastIdx = video.buffered.length - 1;
+            const latestStart = typeof video.buffered.start === 'function' ? video.buffered.start(lastIdx) : 0;
+            const latestEnd = video.buffered.end(lastIdx);
+            const currentTime = video.currentTime || 0;
+            if (!Number.isFinite(latestStart) || !Number.isFinite(latestEnd) || !Number.isFinite(currentTime)) {
+                return null;
+            }
+            return { lastIdx, latestStart, latestEnd, currentTime };
+        } catch {
+            return null;
+        }
+    }
+
+    function computeLiveBufferTarget(latestStart, latestEnd, edgeMargin = 2.0) {
+        if (!Number.isFinite(latestStart) || !Number.isFinite(latestEnd)) {
+            return 0;
+        }
+        if (latestEnd <= latestStart + 0.2) {
+            return latestStart;
+        }
+        return Math.min(latestEnd - 0.05, Math.max(latestStart + 0.1, latestEnd - edgeMargin));
+    }
+
+    function seekAndResumeLiveVideo(video, targetTime) {
+        if (!Number.isFinite(targetTime) || targetTime < 0) return;
+        video.currentTime = targetTime;
+        if (video.paused && typeof video.play === 'function') {
+            try { video.play().catch(() => {}); } catch {}
+        }
+    }
+
     function healLivePlaybackGap(player, state, isWaitingOrFrozen = false) {
         if ((typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) || (typeof document !== 'undefined' && document.querySelector?.('#dvr-vod-overlay'))) {
             return false;
@@ -4441,56 +5281,91 @@
             return false;
         }
         const video = player.getHTMLVideoElement?.();
-        if (!video || video.seeking || video.ended || !video.buffered || video.buffered.length === 0) {
+        if (!video || video.seeking || video.ended) {
             return false;
         }
         const now = Date.now();
+        const strippingActive = (typeof isActivelyStrippingAds !== 'undefined' && Boolean(isActivelyStrippingAds));
+        if (strippingActive) {
+            resetPostAdContiguousHealState();
+        }
         if (now - lastLiveGapHealTime < 1500) {
             return false;
         }
-        const lastIdx = video.buffered.length - 1;
-        const latestStart = video.buffered.start(lastIdx);
-        const latestEnd = video.buffered.end(lastIdx);
-        const currentTime = video.currentTime || 0;
+        const range = readLatestBufferedRange(video);
+        if (!range) {
+            return false;
+        }
+        const { lastIdx, latestStart, latestEnd, currentTime } = range;
 
-        // 1. Disjoint MSE TimeRanges or currentTime stranded before the latest buffered range
-        const recentlyEndedAdStrip = (
-            typeof isActivelyStrippingAds !== 'undefined' && !isActivelyStrippingAds &&
-            typeof lastAdStrippingEndedTime !== 'undefined' && lastAdStrippingEndedTime > 0 &&
-            (now - lastAdStrippingEndedTime) < 20000
+        const neutralActive = (typeof isServingNeutralMedia !== 'undefined' && Boolean(isServingNeutralMedia));
+        let adStripEndedAt = (typeof lastAdStrippingEndedTime !== 'undefined' && lastAdStrippingEndedTime > 0) ? lastAdStrippingEndedTime : 0;
+        let neutralEndedAt = (typeof lastNeutralMediaEndedTime !== 'undefined' && lastNeutralMediaEndedTime > 0) ? lastNeutralMediaEndedTime : 0;
+        let latestAdEndAt = Math.max(adStripEndedAt, neutralEndedAt);
+        if (lastContiguousPostAdHealTime > 0 && latestAdEndAt > lastContiguousPostAdHealTime + 6000) {
+            resetPostAdContiguousHealState();
+        } else if (postAdContiguousHealCount >= 1 && lastContiguousPostAdHealTime > 0 && (now - lastContiguousPostAdHealTime) > 6000) {
+            if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+            if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+            adStripEndedAt = 0;
+            neutralEndedAt = 0;
+            latestAdEndAt = 0;
+            if ((now - lastContiguousPostAdHealTime) >= 15000) {
+                resetPostAdContiguousHealState();
+            }
+        }
+        const recentlyEndedAdStrip = !strippingActive && latestAdEndAt > 0 && (now - latestAdEndAt) < 20000;
+        const postAdLiveReady = recentlyEndedAdStrip && (
+            !neutralActive ||
+            (adStripEndedAt > 0 && (now - adStripEndedAt) >= 1000)
         );
+        const playerStateName = player.getState?.();
+        const isStalledOrBuffering = isWaitingOrFrozen || (video.readyState !== undefined && video.readyState < 3) || playerStateName === 'Buffering' || video.paused;
+
+        // 1. Stranded playhead ahead of buffer (e.g., after hybrid high-res preroll timeline reset)
+        if (currentTime > latestEnd + 0.5 && latestEnd > latestStart + 0.5 && (isStalledOrBuffering || recentlyEndedAdStrip || currentTime > latestEnd + 1.0)) {
+            const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 2.0);
+            lastLiveGapHealTime = now;
+            if (recentlyEndedAdStrip) {
+                if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                resetPostAdContiguousHealState();
+            }
+            seekAndResumeLiveVideo(video, targetTime);
+            return true;
+        }
+
+        // 2. Disjoint MSE TimeRanges or currentTime stranded before the latest buffered range
         if (currentTime < latestStart - 0.05 && latestEnd > latestStart + 0.5) {
             let inActiveSubRange = false;
             if (!recentlyEndedAdStrip) {
-                for (let i = 0; i < lastIdx; i++) {
-                    const rStart = video.buffered.start(i);
-                    const rEnd = video.buffered.end(i);
-                    if (currentTime >= rStart - 0.05 && currentTime < rEnd - 0.3 && video.readyState >= 3 && !video.paused && !isWaitingOrFrozen) {
-                        inActiveSubRange = true;
-                        break;
+                try {
+                    for (let i = 0; i < lastIdx; i++) {
+                        const rStart = video.buffered.start(i);
+                        const rEnd = video.buffered.end(i);
+                        if (currentTime >= rStart - 0.05 && currentTime < rEnd - 0.3 && video.readyState >= 3 && !video.paused && !isWaitingOrFrozen) {
+                            inActiveSubRange = true;
+                            break;
+                        }
                     }
-                }
+                } catch {}
             }
             if (!inActiveSubRange) {
                 const targetTime = (latestEnd - latestStart) > 4.0
-                    ? Math.max(latestStart + 0.1, latestEnd - 3.0)
+                    ? computeLiveBufferTarget(latestStart, latestEnd, 3.0)
                     : (latestStart + 0.1);
                 lastLiveGapHealTime = now;
-                if (recentlyEndedAdStrip && typeof lastAdStrippingEndedTime !== 'undefined') {
-                    lastAdStrippingEndedTime = 0;
+                if (recentlyEndedAdStrip) {
+                    if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                    if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                    resetPostAdContiguousHealState();
                 }
-                video.currentTime = targetTime;
-                if (video.paused && typeof video.play === 'function') {
-                    try { video.play().catch(() => {}); } catch {}
-                }
+                seekAndResumeLiveVideo(video, targetTime);
                 return true;
             }
         }
 
-        // 2. Contiguous range: never seek within normal IVS live buffer (<= 8.5s ahead of currentTime).
-        // Only resume play() if paused with enough buffer, or seek if stalled with > 8.5s of lag behind live edge.
-        const playerStateName = player.getState?.();
-        const isStalledOrBuffering = isWaitingOrFrozen || (video.readyState !== undefined && video.readyState < 3) || playerStateName === 'Buffering' || video.paused;
+        // 3. Paused <video> element while Twitch player expects playback
         const minAutoPlayBuf = currentTime < 1.0 ? 1.5 : 3.0;
         if (video.paused && !player.isPaused?.() && (video.readyState >= 3 || (latestEnd - currentTime) >= minAutoPlayBuf)) {
             lastLiveGapHealTime = now;
@@ -4499,14 +5374,37 @@
             }
             return true;
         }
+
+        // 4. Post-midroll / post-neutral-media contiguous catch-up: jump promptly past stale looped
+        // cachedMedia filler (~12-14s) to the fresh live edge once the ad burst ends.
+        const postAdLag = latestEnd - currentTime;
+        const canFirstContiguousHeal = postAdContiguousHealCount === 0 && postAdLag > 4.0;
+        const settleLagThreshold = (lastContiguousHealWasNeutral && !neutralActive) ? 5.0 : 7.5;
+        const canSettleContiguousHeal = postAdContiguousHealCount === 1 && (now - lastContiguousPostAdHealTime) <= 6000 && postAdLag > settleLagThreshold;
+        if (postAdLiveReady && (canFirstContiguousHeal || canSettleContiguousHeal) && latestEnd > latestStart + 2.5) {
+            const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 2.0);
+            if (targetTime > currentTime + 1.5) {
+                lastLiveGapHealTime = now;
+                lastContiguousPostAdHealTime = now;
+                if (canSettleContiguousHeal) {
+                    postAdContiguousHealCount = 2;
+                    if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                    if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                } else {
+                    postAdContiguousHealCount = 1;
+                    lastContiguousHealWasNeutral = neutralActive;
+                }
+                seekAndResumeLiveVideo(video, targetTime);
+                return true;
+            }
+        }
+
+        // 5. General contiguous range stall: never seek within normal IVS live buffer (<= 8.5s ahead of currentTime).
         if (isStalledOrBuffering && (latestEnd - currentTime) > 8.5 && latestEnd > latestStart + 3.0) {
-            const targetTime = Math.max(latestStart + 0.1, latestEnd - 3.0);
+            const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 3.0);
             if (targetTime > currentTime + 1.0) {
                 lastLiveGapHealTime = now;
-                video.currentTime = targetTime;
-                if (video.paused && typeof video.play === 'function') {
-                    try { video.play().catch(() => {}); } catch {}
-                }
+                seekAndResumeLiveVideo(video, targetTime);
                 return true;
             }
         }
