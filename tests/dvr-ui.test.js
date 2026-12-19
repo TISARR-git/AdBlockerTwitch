@@ -43,7 +43,13 @@ class FakeElement {
             has: (cls) => classes.has(cls),
             contains: (cls) => classes.has(cls),
             add: (...clss) => clss.forEach(c => classes.add(c)),
-            remove: (...clss) => clss.forEach(c => classes.delete(c))
+            remove: (...clss) => clss.forEach(c => classes.delete(c)),
+            toggle: (cls, force) => {
+                const shouldAdd = typeof force === 'boolean' ? force : !classes.has(cls);
+                if (shouldAdd) classes.add(cls);
+                else classes.delete(cls);
+                return shouldAdd;
+            }
         };
     }
 
@@ -120,9 +126,27 @@ class FakeElement {
         if (selector === 'video' && this.tagName === 'VIDEO') return true;
         if (selector.includes('.video-player') && this.classList.has('video-player')) return true;
         if (selector.includes('[data-a-target="video-player"]') && this.attributes['data-a-target'] === 'video-player') return true;
+        if (selector.includes(',')) {
+            return selector.split(',').some(part => this.matches(part.trim()));
+        }
+        const attrMatch = selector.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+        if (attrMatch) {
+            const [, attrName, expectedVal] = attrMatch;
+            if (expectedVal === undefined) return Object.prototype.hasOwnProperty.call(this.attributes, attrName);
+            return this.attributes[attrName] === expectedVal;
+        }
         if (selector.startsWith('#') && this.id === selector.slice(1)) return true;
         if (selector.startsWith('.') && this.classList.has(selector.slice(1))) return true;
         return false;
+    }
+
+    closest(selector) {
+        let cur = this;
+        while (cur) {
+            if (cur.matches?.(selector)) return cur;
+            cur = cur.parentElement;
+        }
+        return null;
     }
 
     querySelector(selector) {
@@ -206,6 +230,7 @@ class FakeElement {
 function createDvrContext(initialPathname = '/streamer1') {
     const domElements = new Map();
     const windowListeners = {};
+    const windowListenerEntries = {};
     let currentPath = initialPathname;
 
     const doc = {
@@ -239,13 +264,18 @@ function createDvrContext(initialPathname = '/streamer1') {
             pathname: currentPath,
             href: 'https://www.twitch.tv' + currentPath
         },
-        addEventListener: (event, cb) => {
+        addEventListener: (event, cb, options) => {
             if (!windowListeners[event]) windowListeners[event] = [];
+            if (!windowListenerEntries[event]) windowListenerEntries[event] = [];
             windowListeners[event].push(cb);
+            windowListenerEntries[event].push({ cb, options });
         },
         removeEventListener: (event, cb) => {
             if (windowListeners[event]) {
                 windowListeners[event] = windowListeners[event].filter(fn => fn !== cb);
+            }
+            if (windowListenerEntries[event]) {
+                windowListenerEntries[event] = windowListenerEntries[event].filter(e => e.cb !== cb);
             }
         },
         dispatchEvent: (event) => {
@@ -321,7 +351,7 @@ function createDvrContext(initialPathname = '/streamer1') {
 
     const instrumentedSource = source.replace(
         /\}\)\(\);?\s*$/,
-        'window.__dvrTest = { dvrState, switchToLive, findVideoElement, switchToVod, setupControlsForOverlay, checkUrlChange, initDvrBar };\n})();'
+        'window.__dvrTest = { dvrState, switchToLive, findVideoElement, switchToVod, setupControlsForOverlay, checkUrlChange, initDvrBar, updateDvrUI };\n})();'
     );
 
     vm.runInContext(instrumentedSource, context);
@@ -332,6 +362,7 @@ function createDvrContext(initialPathname = '/streamer1') {
         win,
         doc,
         historyObj,
+        windowListenerEntries,
         dvrTest: context.window.__dvrTest
     };
 }
@@ -657,4 +688,405 @@ test('tooltip hover updates .dvr-tooltip-time without destroying .dvr-tooltip-pr
     assert.equal(tooltip.classList.contains('has-preview'), true, '.has-preview must be set');
     assert.equal(sprite.style.backgroundImage, 'url("https://cdn.example/high-0.jpg")');
     assert.equal(sprite.style.backgroundPosition, '-180px -101px');
+});
+
+test('updateDvrUI() in live mode NEVER seeks video.currentTime or calls video.play() (no SourceBuffer.remove interference)', () => {
+    const { dvrTest, domElements } = createDvrContext('/streamer1');
+    const { dvrState, initDvrBar, updateDvrUI } = dvrTest;
+
+    const playerContainer = new FakeElement('DIV', 'player-container', ['video-player']);
+    const nativeVideo = new FakeElement('VIDEO', 'native-video');
+    let seekWrites = 0;
+    let currentTimeVal = 10.0;
+    Object.defineProperty(nativeVideo, 'currentTime', {
+        get: () => currentTimeVal,
+        set: (v) => { seekWrites++; currentTimeVal = v; }
+    });
+    nativeVideo.readyState = 1;
+    nativeVideo.paused = false;
+    nativeVideo.seeking = false;
+    nativeVideo.ended = false;
+    nativeVideo.buffered = {
+        length: 2,
+        start: (i) => (i === 0 ? 0 : 25.0),
+        end: (i) => (i === 0 ? 12.0 : 40.0)
+    };
+    playerContainer.appendChild(nativeVideo);
+    domElements.set('player-container', playerContainer);
+
+    initDvrBar();
+    const dvrBar = playerContainer.querySelector('#twitch-adblocker-dvr-bar');
+    domElements.set('twitch-adblocker-dvr-bar', dvrBar);
+
+    dvrState.enabled = true;
+    dvrState.isVodMode = false;
+    dvrState.videoElement = nativeVideo;
+    dvrState.totalDuration = 300;
+
+    // Run 5 consecutive 1Hz UI ticks with disjoint ranges, low readyState, and frozen position
+    for (let i = 0; i < 5; i++) {
+        updateDvrUI();
+    }
+    assert.equal(seekWrites, 0, 'updateDvrUI() must NEVER mutate video.currentTime in live mode');
+    assert.equal(nativeVideo.played, false, 'updateDvrUI() must NEVER call video.play() in live mode');
+    assert.equal(currentTimeVal, 10.0);
+
+    // Even when buffered.end throws IndexSizeError during MSE flush, updateDvrUI() must not crash
+    nativeVideo.buffered = { length: 1, start: () => { throw new Error('IndexSizeError'); }, end: () => { throw new Error('IndexSizeError'); } };
+    assert.doesNotThrow(() => updateDvrUI());
+    if (typeof dvrTest.cleanupDvr === 'function') dvrTest.cleanupDvr();
+});
+
+// Reusable helpers for keyboard live-DVR unit tests
+function createMockHlsClass() {
+    const instances = [];
+    class MockHls {
+        constructor(config = {}) {
+            this.config = config;
+            this.handlers = {};
+            this.loadedSources = [];
+            this.startLoadCalls = [];
+            this.attachedMedia = null;
+            this.destroyed = false;
+            this.currentLevel = -1;
+            instances.push(this);
+        }
+        static isSupported() {
+            return true;
+        }
+        on(evt, fn) {
+            if (!this.handlers[evt]) this.handlers[evt] = [];
+            this.handlers[evt].push(fn);
+        }
+        off(evt, fn) {
+            if (!this.handlers[evt]) return;
+            this.handlers[evt] = this.handlers[evt].filter(h => h !== fn);
+        }
+        emit(evt, data) {
+            for (const fn of [...(this.handlers[evt] || [])]) {
+                fn(evt, data);
+            }
+        }
+        loadSource(url) {
+            this.loadedSources.push(url);
+        }
+        attachMedia(media) {
+            this.attachedMedia = media;
+        }
+        startLoad(pos) {
+            this.startLoadCalls.push(pos);
+        }
+        destroy() {
+            this.destroyed = true;
+        }
+    }
+    MockHls.Events = {
+        MANIFEST_PARSED: 'hlsManifestParsed',
+        LEVEL_LOADED: 'hlsLevelLoaded',
+        FRAG_LOADED: 'hlsFragLoaded',
+        ERROR: 'hlsError'
+    };
+    return { MockHls, instances };
+}
+
+function createKeydownEvent(key, overrides = {}) {
+    const state = {
+        defaultPrevented: false,
+        propagationStopped: false,
+        immediatePropagationStopped: false
+    };
+    const evt = {
+        type: 'keydown',
+        key,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        target: new FakeElement('BODY'),
+        preventDefault() { state.defaultPrevented = true; },
+        stopPropagation() { state.propagationStopped = true; },
+        stopImmediatePropagation() { state.immediatePropagationStopped = true; },
+        ...overrides,
+        _state: state
+    };
+    return evt;
+}
+
+function setupLiveKeyboardHarness(pathname = '/streamer1', { attachHls = true } = {}) {
+    const ctx = createDvrContext(pathname);
+    const { dvrTest, domElements, win, doc } = ctx;
+    const { dvrState, initDvrBar } = dvrTest;
+
+    const playerContainer = new FakeElement('DIV', 'player-container', ['video-player']);
+    const videoRef = new FakeElement('DIV', 'video-ref', ['video-ref']);
+    const nativeVideo = new FakeElement('VIDEO', 'native-twitch-video');
+    nativeVideo.volume = 0.6;
+    nativeVideo.muted = false;
+    videoRef.appendChild(nativeVideo);
+    playerContainer.appendChild(videoRef);
+    domElements.set('player-container', playerContainer);
+
+    initDvrBar();
+    const dvrBar = playerContainer.querySelector('#twitch-adblocker-dvr-bar');
+    domElements.set('twitch-adblocker-dvr-bar', dvrBar);
+
+    dvrState.enabled = true;
+    dvrState.userEnabled = true;
+    dvrState.isSubscriber = false;
+    dvrState.channelName = 'streamer1';
+    dvrState.vodId = '999001';
+    dvrState.vodPlaylistUrl = 'data:application/vnd.apple.mpegurl;base64,I0VYVE0zVQ==';
+    dvrState.totalDuration = 3630;
+    dvrState.videoElement = nativeVideo;
+    dvrState.isVodMode = false;
+
+    const { MockHls, instances: hlsInstances } = createMockHlsClass();
+    if (attachHls) {
+        win.Hls = MockHls;
+    } else {
+        win.dispatchEvent(new contextWindowCustomEvent('message', {
+            data: {
+                type: 'TWITCH_ADBLOCK_SETTINGS',
+                resources: { hlsJs: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/scripts/hls.min.js' },
+                settings: { dvrEnabled: true }
+            }
+        }));
+    }
+
+    return {
+        ...ctx,
+        playerContainer,
+        videoRef,
+        nativeVideo,
+        dvrBar,
+        MockHls,
+        hlsInstances,
+        flushMicrotasks: () => new Promise(resolve => setImmediate(resolve))
+    };
+}
+
+test('Keyboard DVR binds in capture phase on window and ArrowLeft in LIVE mode switches directly to VOD without clicking DVR bar', async () => {
+    const h = setupLiveKeyboardHarness('/streamer1');
+    const { dvrState } = h.dvrTest;
+
+    // Verify capture-phase registration on window so Twitch player handlers cannot swallow arrow keys
+    const keydownEntries = h.windowListenerEntries.keydown || [];
+    assert.equal(keydownEntries.length, 1, 'Exactly one keydown listener should be registered on window');
+    assert.equal(keydownEntries[0].options?.capture, true, 'keydown listener must use capture phase');
+
+    // Simulate focus inside Twitch's player volume slider (<input type="range" data-a-target="player-volume-slider">)
+    const volumeSlider = new FakeElement('INPUT');
+    volumeSlider.setAttribute('type', 'range');
+    volumeSlider.setAttribute('data-a-target', 'player-volume-slider');
+
+    const ev = createKeydownEvent('ArrowLeft', { target: volumeSlider });
+    h.win.dispatchEvent(ev);
+
+    assert.equal(ev._state.defaultPrevented, true, 'ArrowLeft must call preventDefault()');
+    assert.equal(ev._state.propagationStopped, true, 'ArrowLeft must call stopPropagation()');
+    assert.equal(ev._state.immediatePropagationStopped, true, 'ArrowLeft must call stopImmediatePropagation()');
+    assert.equal(dvrState.vodSwitchInProgress, true, 'Live -> VOD transition should start immediately');
+    assert.equal(h.dvrBar.classList.contains('visible'), true, 'DVR bar should become visible as visual feedback');
+
+    await h.flushMicrotasks();
+
+    assert.equal(h.hlsInstances.length, 1, 'One HLS instance should be created');
+    assert.equal(dvrState.isVodMode, true, 'Should now be in VOD mode');
+    assert.ok(dvrState.overlayVideo, 'Overlay video must be created');
+
+    // Simulate HLS playlist loading where published VOD (3590s) lags 40s behind live clock (3630s)
+    const hls = h.hlsInstances[0];
+    hls.emit(h.MockHls.Events.MANIFEST_PARSED, { levels: [{ height: 1080 }] });
+    hls.emit(h.MockHls.Events.LEVEL_LOADED, { details: { totalduration: 3590 } });
+
+    // Must land 10s before published VOD edge (3580), NOT clamped at 3588 (2s before EOF)!
+    assert.equal(dvrState.overlayVideo.currentTime, 3580, 'Should seek to vodDuration - 10s for full 10s runway');
+    assert.equal(hls.startLoadCalls[hls.startLoadCalls.length - 1], 3580, 'hls.startLoad should be called with 3580');
+    assert.equal(dvrState.vodSwitchInProgress, false, 'vodSwitchInProgress clears after LEVEL_LOADED');
+    assert.equal(h.dvrBar.querySelector('.dvr-live-btn').textContent, 'GO LIVE');
+    assert.equal(h.dvrBar.querySelector('.dvr-current-time').textContent, '00:59:40');
+});
+
+test('Rapid ArrowLeft presses from LIVE accumulate cleanly while loading HLS.js and before metadata is ready', async () => {
+    const h = setupLiveKeyboardHarness('/streamer1', { attachHls: false });
+    const { dvrState } = h.dvrTest;
+
+    // Tap 1: starts loading hls.min.js asynchronously
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    // Tap 2: still awaiting hls.min.js script onload
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    assert.equal(dvrState.pendingSeek?.mode, 'from-live');
+    assert.equal(dvrState.pendingSeek?.backOffset, 20, 'Second tap during script load must accumulate to -20s');
+
+    // Complete hls.min.js script load
+    const hlsScripts = h.doc.head.children.filter(el => el.tagName === 'SCRIPT');
+    assert.equal(hlsScripts.length, 1, 'Only one hls.min.js script tag should be injected');
+    h.win.Hls = h.MockHls;
+    hlsScripts[0].onload();
+    await h.flushMicrotasks();
+
+    assert.equal(h.hlsInstances.length, 1, 'Rapid taps must NOT spawn duplicate HLS instances');
+
+    // Tap 3: after HLS created, before LEVEL_LOADED (overlayVideo.currentTime is still 0!)
+    dvrState.overlayVideo.readyState = 0;
+    dvrState.overlayVideo.currentTime = 0;
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    assert.equal(dvrState.pendingSeek?.backOffset, 30, 'Third tap before LEVEL_LOADED must accumulate to -30s');
+
+    // LEVEL_LOADED resolves true VOD length (3590s)
+    const hls = h.hlsInstances[0];
+    hls.emit(h.MockHls.Events.MANIFEST_PARSED, { levels: [{ height: 1080 }] });
+    hls.emit(h.MockHls.Events.LEVEL_LOADED, { details: { totalduration: 3590 } });
+    assert.equal(dvrState.overlayVideo.currentTime, 3560, 'All 3 rapid taps must resolve to 3590 - 30 = 3560');
+
+    // Tap 4: right after LEVEL_LOADED while readyState is still 0 and video.currentTime still reads 0
+    dvrState.overlayVideo.readyState = 0;
+    dvrState.overlayVideo.currentTime = 0;
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    assert.equal(dvrState.overlayVideo.currentTime, 3550, 'Tap before HAVE_METADATA must seek to 3550, NEVER 00:00:00');
+    assert.equal(hls.startLoadCalls[hls.startLoadCalls.length - 1], 3550, 'hls.startLoad should redirect to 3550');
+});
+
+test('Cancelling live->VOD switch with ArrowRight before HLS loads preserves untouched live volume and mute state', async () => {
+    const h = setupLiveKeyboardHarness('/streamer1', { attachHls: false });
+    const { dvrState } = h.dvrTest;
+
+    h.nativeVideo.volume = 0.35;
+    h.nativeVideo.muted = true;
+
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    assert.equal(dvrState.vodSwitchInProgress, true);
+
+    // Immediately press ArrowRight to cancel and stay live
+    h.win.dispatchEvent(createKeydownEvent('ArrowRight'));
+    assert.equal(dvrState.vodSwitchInProgress, false, 'Pending switch should be cancelled');
+    assert.equal(dvrState.isVodMode, false);
+    assert.equal(h.nativeVideo.volume, 0.35, 'Live volume must remain untouched');
+    assert.equal(h.nativeVideo.muted, true, 'Live mute state must remain untouched');
+
+    // Even when hls.min.js finishes loading later, stale switch must abort cleanly
+    const hlsScripts = h.doc.head.children.filter(el => el.tagName === 'SCRIPT');
+    assert.equal(hlsScripts.length, 1, 'One hls.min.js script tag should be pending');
+    h.win.Hls = h.MockHls;
+    hlsScripts[0].onload();
+    await h.flushMicrotasks();
+    assert.equal(h.hlsInstances.length, 0, 'Cancelled switch must not create an HLS instance');
+    assert.equal(dvrState.isVodMode, false);
+});
+
+test('ArrowRight in VOD seeks forward, returns smoothly to LIVE at VOD edge, and round-trips back to VOD on next ArrowLeft', async () => {
+    const h = setupLiveKeyboardHarness('/streamer1');
+    const { dvrState } = h.dvrTest;
+
+    // 1. LIVE -> VOD via ArrowLeft x2 (-20s)
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    await h.flushMicrotasks();
+
+    const hls1 = h.hlsInstances[0];
+    hls1.emit(h.MockHls.Events.MANIFEST_PARSED, { levels: [{ height: 1080 }] });
+    hls1.emit(h.MockHls.Events.LEVEL_LOADED, { details: { totalduration: 3590 } });
+    dvrState.overlayVideo.readyState = 4;
+    dvrState.overlayVideo.duration = 3590;
+    assert.equal(dvrState.overlayVideo.currentTime, 3570);
+
+    // 2. ArrowRight once -> 3580 (stays in VOD)
+    h.win.dispatchEvent(createKeydownEvent('ArrowRight'));
+    assert.equal(dvrState.isVodMode, true);
+    assert.equal(dvrState.overlayVideo.currentTime, 3580);
+
+    // 3. ArrowRight again -> 3590 >= 3588 -> returns to LIVE!
+    h.win.dispatchEvent(createKeydownEvent('ArrowRight'));
+    assert.equal(dvrState.isVodMode, false, 'Reaching VOD edge with ArrowRight must return to LIVE');
+    assert.equal(hls1.destroyed, true, 'HLS instance must be destroyed when returning to LIVE');
+    assert.equal(h.nativeVideo.style.visibility, 'visible');
+
+    // 4. ArrowLeft again from LIVE -> smoothly enters VOD again
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    await h.flushMicrotasks();
+    assert.equal(h.hlsInstances.length, 2);
+    const hls2 = h.hlsInstances[1];
+    hls2.emit(h.MockHls.Events.LEVEL_LOADED, { details: { totalduration: 3620 } });
+    assert.equal(dvrState.isVodMode, true);
+    assert.equal(dvrState.overlayVideo.currentTime, 3610);
+});
+
+test('ArrowLeft in LIVE mode handles totalDuration === 0 by resolving against published VOD length instead of jumping to 00:00:00', async () => {
+    const h = setupLiveKeyboardHarness('/streamer1');
+    const { dvrState } = h.dvrTest;
+    dvrState.totalDuration = 0;
+
+    h.win.dispatchEvent(createKeydownEvent('ArrowLeft'));
+    await h.flushMicrotasks();
+
+    const hls = h.hlsInstances[0];
+    assert.equal(hls.config.startPosition, -1, 'Should use startPosition -1 when totalDuration is unknown (0)');
+    hls.emit(h.MockHls.Events.LEVEL_LOADED, { details: { totalduration: 180 } });
+    assert.equal(dvrState.overlayVideo.currentTime, 170, 'Should resolve to 180 - 10 = 170s, not 00:00:00');
+    assert.equal(dvrState.totalDuration, 180, 'Should sync totalDuration from published VOD');
+});
+
+test('Keyboard DVR never hijacks editable inputs, modifier shortcuts, subscribers, native seekbar, disabled DVR, or VOD/clip routes', () => {
+    const h = setupLiveKeyboardHarness('/streamer1');
+    const { dvrState } = h.dvrTest;
+
+    // 1. Editable targets: text input, search input, textarea, select, contenteditable + child, shadow DOM input
+    const textInput = new FakeElement('INPUT');
+    textInput.setAttribute('type', 'text');
+    const textarea = new FakeElement('TEXTAREA');
+    const select = new FakeElement('SELECT');
+    const chatBox = new FakeElement('DIV');
+    chatBox.setAttribute('contenteditable', 'true');
+    chatBox.isContentEditable = true;
+    const chatSpan = new FakeElement('SPAN');
+    chatBox.appendChild(chatSpan);
+    const shadowHost = new FakeElement('DIV');
+    const shadowInput = new FakeElement('INPUT');
+
+    for (const ev of [
+        createKeydownEvent('ArrowLeft', { target: textInput }),
+        createKeydownEvent('ArrowLeft', { target: textarea }),
+        createKeydownEvent('ArrowLeft', { target: select }),
+        createKeydownEvent('ArrowLeft', { target: chatBox }),
+        createKeydownEvent('ArrowLeft', { target: chatSpan }),
+        createKeydownEvent('ArrowLeft', { target: shadowHost, composedPath: () => [shadowInput, shadowHost] }),
+        createKeydownEvent('ArrowLeft', { altKey: true }),
+        createKeydownEvent('ArrowLeft', { ctrlKey: true }),
+        createKeydownEvent('ArrowLeft', { metaKey: true })
+    ]) {
+        h.win.dispatchEvent(ev);
+        assert.equal(ev._state.defaultPrevented, false, 'Editable/modifier event must NOT be hijacked');
+        assert.equal(dvrState.vodSwitchInProgress, false);
+    }
+
+    // 2. Subscriber (has Twitch native DVR)
+    dvrState.isSubscriber = true;
+    const subEv = createKeydownEvent('ArrowLeft');
+    h.win.dispatchEvent(subEv);
+    assert.equal(subEv._state.defaultPrevented, false, 'Subscribers must NOT be hijacked');
+    dvrState.isSubscriber = false;
+
+    // 3. Native Twitch seekbar present in DOM
+    const nativeSeekbar = new FakeElement('DIV');
+    nativeSeekbar.setAttribute('data-a-target', 'player-seekbar');
+    h.domElements.set('native-seekbar', nativeSeekbar);
+    const nativeEv = createKeydownEvent('ArrowLeft');
+    h.win.dispatchEvent(nativeEv);
+    assert.equal(nativeEv._state.defaultPrevented, false, 'Native seekbar must NOT be hijacked');
+    h.domElements.delete('native-seekbar');
+
+    // 4. DVR disabled in popup
+    dvrState.userEnabled = false;
+    const disabledEv = createKeydownEvent('ArrowLeft');
+    h.win.dispatchEvent(disabledEv);
+    assert.equal(disabledEv._state.defaultPrevented, false, 'Disabled DVR must NOT hijack arrow keys');
+    dvrState.userEnabled = true;
+
+    // 5. VOD and clip routes
+    for (const nonLivePath of ['/videos/123456', '/streamer1/videos', '/streamer1/clip/FunnyClip']) {
+        h.win.location.pathname = nonLivePath;
+        const routeEv = createKeydownEvent('ArrowLeft');
+        h.win.dispatchEvent(routeEv);
+        assert.equal(routeEv._state.defaultPrevented, false, `Non-live route ${nonLivePath} must NOT be hijacked`);
+    }
 });

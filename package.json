@@ -1,6 +1,6 @@
 {
   "name": "twitch-adblocker",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Block Twitch ads + Watch sub-only VODs for free",
   "scripts": {
     "test": "node --test tests/*.test.js",

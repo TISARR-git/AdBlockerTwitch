@@ -27,7 +27,12 @@
         videoElement: null,
         vodId: null,
         vodPlaylistUrl: null,   // CloudFront VOD playlist URL
+        vodDuration: 0,         // Published VOD playlist duration from HLS LEVEL_LOADED
         isVodMode: false,       // true when viewing VOD, false for live
+        vodSwitchInProgress: false, // True while switching live -> VOD before initial media playlist bounds
+        vodSwitchGeneration: 0, // Monotonic token to cancel stale async switchToVod calls
+        pendingSeek: null,      // { mode: 'from-live', backOffset } | { mode: 'absolute', time }
+        pendingVodTime: null,   // Target time applied before overlayVideo reaches HAVE_METADATA
         hlsInstance: null,      // HLS.js instance for VOD playback
         overlayVideo: null,
         userAdjustingVolume: false, // Flag to prevent guardian during user interaction
@@ -43,6 +48,7 @@
         savedVolume: 1,         // [BUG-01] Persist saved volume
         savedMuted: false,      // [BUG-01] Persist saved mute state
         initializeForChannel: null,
+        showDvrBar: null,
         thumbnailProvider: null,
         donationIconEnabled: safeGetLocalStorage('twDonationIconEnabled') !== 'false' // Show Ko-fi heart icon
     };
@@ -141,7 +147,7 @@
                                 dvrState.qualityObserver = null;
                             }
                             resetThumbnailPreviewUi();
-                            if (dvrState.isVodMode) switchToLive();
+                            if (dvrState.isVodMode || dvrState.vodSwitchInProgress) switchToLive();
                         }
                     }
                     // Force update UI visibility immediately if DOM exists
@@ -266,8 +272,117 @@
             ? Math.min(target, Math.max(0, duration - Math.min(2, duration / 2))) : target;
     }
 
+    function isNodeConnected(node) {
+        if (!node) return false;
+        if (node.isConnected === false) return false;
+        if (typeof document.body?.contains === 'function') {
+            return document.body.contains(node);
+        }
+        return Boolean(node.parentElement);
+    }
+
+    function isLiveChannelRoute(pathname = window.location.pathname) {
+        if (typeof pathname !== 'string') return false;
+        if (pathname.startsWith('/videos/') || pathname.includes('/videos') || pathname.includes('/clip/')) {
+            return false;
+        }
+        const parts = pathname.split('/').filter(Boolean);
+        if (parts.length !== 1) return false;
+        return !['directory', 'videos', 'settings', 'subscriptions', 'drops', 'wallet', 'downloads', 'jobs', 'turbo', 'p', 'u', 'popout', 'moderator'].includes(parts[0].toLowerCase());
+    }
+
+    function getPlayableVodEdge(video) {
+        const ranges = video?.seekable;
+        if (ranges?.length) {
+            try {
+                const end = ranges.end(ranges.length - 1);
+                if (Number.isFinite(end) && end > 0) return end;
+            } catch (e) {}
+        }
+        if (Number.isFinite(video?.duration) && video.duration > 0) {
+            return video.duration;
+        }
+        if (Number.isFinite(dvrState.vodDuration) && dvrState.vodDuration > 0) {
+            return dvrState.vodDuration;
+        }
+        return Number.isFinite(dvrState.totalDuration) && dvrState.totalDuration > 0 ? dvrState.totalDuration : 0;
+    }
+
+    function getEffectiveVodTime(video) {
+        if (!video) {
+            return Number.isFinite(dvrState.pendingVodTime) ? dvrState.pendingVodTime : 0;
+        }
+        const rawCurrent = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        const hasPending = Number.isFinite(dvrState.pendingVodTime);
+        if (hasPending) {
+            if (video.readyState === 0) return dvrState.pendingVodTime;
+            if (rawCurrent === 0 && dvrState.pendingVodTime > 0) return dvrState.pendingVodTime;
+        }
+        return rawCurrent;
+    }
+
+    function resolvePendingSeekTime(fallbackTime, video, knownVodDuration) {
+        const pending = dvrState.pendingSeek;
+        let requested = Number.isFinite(fallbackTime) && fallbackTime >= 0 ? fallbackTime : 0;
+        if (pending) {
+            if (pending.mode === 'from-live') {
+                const refDuration = (Number.isFinite(knownVodDuration) && knownVodDuration > 0)
+                    ? knownVodDuration
+                    : (dvrState.vodDuration || dvrState.totalDuration || 0);
+                requested = Math.max(0, refDuration - pending.backOffset);
+            } else if (pending.mode === 'absolute' && Number.isFinite(pending.time)) {
+                requested = Math.max(0, pending.time);
+            }
+        }
+        return clampDvrSeek(requested, video, knownVodDuration || dvrState.vodDuration || dvrState.totalDuration);
+    }
+
+    function applyVodOverlaySeek(targetTime, options = {}) {
+        const overlay = dvrState.overlayVideo;
+        if (!overlay) return 0;
+
+        const knownDuration = dvrState.vodDuration || dvrState.totalDuration || 0;
+        const bounded = clampDvrSeek(targetTime, overlay, knownDuration);
+        dvrState.pendingVodTime = overlay.readyState === 0 ? bounded : null;
+        overlay.currentTime = bounded;
+
+        if (overlay.readyState === 0 && dvrState.hlsInstance && typeof dvrState.hlsInstance.startLoad === 'function') {
+            dvrState.hlsInstance.startLoad(bounded);
+        }
+
+        overlay.style.visibility = 'visible';
+        overlay.style.display = 'block';
+
+        const shouldPlay = (options.autoPlay && overlay.paused) || (options.resumeIfEnded && overlay.ended);
+        if (shouldPlay && typeof overlay.play === 'function') {
+            overlay.play().catch(e => console.log('[DVR UI] Seek play error:', e));
+        }
+
+        return bounded;
+    }
+
+    function revealDvrFeedback() {
+        const bar = document.getElementById(DVR_BAR_ID);
+        if (bar && dvrState.userEnabled && dvrState.enabled && dvrState.isSubscriber !== true) {
+            if (bar.style.display !== 'block') {
+                bar.style.display = 'block';
+            }
+        }
+        if (typeof dvrState.showDvrBar === 'function') {
+            dvrState.showDvrBar();
+        }
+        updateDvrUI({ advanceClock: false });
+    }
+
     // Switch to VOD playback - Uses overlay that replaces original video
-    async function switchToVod(seekTime) {
+    async function switchToVod(seekTime, options = {}) {
+        const fromLiveOffset = Number.isFinite(options?.fromLiveOffset) && options.fromLiveOffset > 0
+            ? options.fromLiveOffset
+            : 0;
+        const nextPendingSeek = fromLiveOffset > 0
+            ? { mode: 'from-live', backOffset: fromLiveOffset }
+            : { mode: 'absolute', time: Math.max(0, Number.isFinite(seekTime) ? seekTime : 0) };
+
         console.log('[DVR DEBUG] Attempting switch to VOD at', seekTime);
         console.log('[DVR DEBUG] Current State:', {
             videoElement: dvrState.videoElement,
@@ -275,9 +390,9 @@
             playlistUrl: dvrState.vodPlaylistUrl ? 'yes' : 'no'
         });
 
-        // Fallback: Try to find video element if missing
-        if (!dvrState.videoElement) {
-            console.log('[DVR UI] Video element missing, trying to find it...');
+        // Fallback: Try to find video element if missing or detached
+        if (!dvrState.videoElement || dvrState.videoElement.isConnected === false || dvrState.videoElement.matches?.('#dvr-vod-overlay, .dvr-overlay-video')) {
+            console.log('[DVR UI] Video element missing or stale, trying to find it...');
             dvrState.videoElement = findVideoElement();
             console.log('[DVR DEBUG] Video element found?', !!dvrState.videoElement);
         }
@@ -285,22 +400,24 @@
         // OPTIMIZATION: If already in VOD mode with valid overlay, just seek!
         // This prevents rebuilding HLS, Quality resets, and black screens.
         // Also allow fast seek if hlsInstance exists, even if isVodMode flag is stale
-        if ((dvrState.isVodMode || dvrState.hlsInstance) && dvrState.hlsInstance && dvrState.overlayVideo && document.body.contains(dvrState.overlayVideo)) {
-            console.log('[DVR UI] Fast seek in VOD mode to', formatTime(seekTime));
-            dvrState.overlayVideo.currentTime = clampDvrSeek(seekTime, dvrState.overlayVideo);
-
-            // Ensure visible (fix for black screen)
-            dvrState.overlayVideo.style.visibility = 'visible';
-            dvrState.overlayVideo.style.display = 'block';
-
-            if (dvrState.overlayVideo.paused) {
-                dvrState.overlayVideo.play().catch(e => console.log('[DVR UI] Seek play error:', e));
+        if ((dvrState.isVodMode || dvrState.hlsInstance) && dvrState.hlsInstance && dvrState.overlayVideo && isNodeConnected(dvrState.overlayVideo)) {
+            if (dvrState.vodSwitchInProgress) {
+                dvrState.pendingSeek = nextPendingSeek;
+                return true;
             }
+            console.log('[DVR UI] Fast seek in VOD mode to', formatTime(seekTime));
+            applyVodOverlaySeek(seekTime, { autoPlay: true });
             // Ensure quality is consistent
             if (dvrState.preferredQuality !== undefined && dvrState.preferredQuality !== -1 && dvrState.hlsInstance.currentLevel !== dvrState.preferredQuality) {
                 console.log('[DVR UI] Fast seek restoring quality:', dvrState.preferredQuality);
                 dvrState.hlsInstance.currentLevel = dvrState.preferredQuality;
             }
+            return true;
+        }
+
+        // If an async live -> VOD transition is already loading HLS.js, update its target without duplicating it
+        if (dvrState.vodSwitchInProgress) {
+            dvrState.pendingSeek = nextPendingSeek;
             return true;
         }
 
@@ -311,17 +428,53 @@
             });
             // One last try specifically for the video element
             dvrState.videoElement = findVideoElement();
-            if (!dvrState.videoElement) return false;
+            if (!dvrState.vodPlaylistUrl || !dvrState.videoElement) return false;
         }
+
+        const switchGen = ++dvrState.vodSwitchGeneration;
+        dvrState.vodSwitchInProgress = true;
+        dvrState.pendingSeek = nextPendingSeek;
+        dvrState.pendingVodTime = null;
 
         try {
             const Hls = await loadHlsJs();
+            if (switchGen !== dvrState.vodSwitchGeneration) {
+                return false;
+            }
             if (!Hls.isSupported()) {
                 console.log('[DVR UI] HLS.js not supported');
+                dvrState.vodSwitchInProgress = false;
+                dvrState.pendingSeek = null;
                 return false;
             }
 
-            console.log('[DVR UI] Switching to VOD mode at', formatTime(seekTime));
+            if (dvrState.pendingSeek?.mode === 'from-live' && dvrState.pendingSeek.backOffset <= 0) {
+                dvrState.vodSwitchInProgress = false;
+                dvrState.pendingSeek = null;
+                return false;
+            }
+
+            if (!dvrState.videoElement || dvrState.videoElement.isConnected === false || dvrState.videoElement.matches?.('#dvr-vod-overlay, .dvr-overlay-video')) {
+                dvrState.videoElement = findVideoElement();
+                if (!dvrState.videoElement) {
+                    dvrState.vodSwitchInProgress = false;
+                    dvrState.pendingSeek = null;
+                    return false;
+                }
+            }
+
+            let initialStartPosition = Number.isFinite(seekTime) && seekTime >= 0 ? seekTime : 0;
+            if (dvrState.pendingSeek) {
+                if (dvrState.pendingSeek.mode === 'from-live') {
+                    initialStartPosition = dvrState.totalDuration > 0
+                        ? Math.max(0, dvrState.totalDuration - dvrState.pendingSeek.backOffset)
+                        : -1;
+                } else if (Number.isFinite(dvrState.pendingSeek.time)) {
+                    initialStartPosition = Math.max(0, dvrState.pendingSeek.time);
+                }
+            }
+
+            console.log('[DVR UI] Switching to VOD mode at', initialStartPosition >= 0 ? formatTime(initialStartPosition) : 'live-edge');
 
             // Destroy existing HLS instance if any
             if (dvrState.hlsInstance) {
@@ -363,8 +516,8 @@
             overlayVideo.className = 'dvr-overlay-video';
 
             // Copy exact styling from original video
-            const origRect = originalVideo.getBoundingClientRect();
-            const origStyle = window.getComputedStyle(originalVideo);
+            const origRect = originalVideo.getBoundingClientRect?.();
+            const origStyle = window.getComputedStyle?.(originalVideo);
 
             overlayVideo.style.cssText = `
                 position: absolute;
@@ -383,11 +536,13 @@
             overlayVideo.autoplay = true;
 
             // Find the video-ref container and insert overlay there
-            const videoRef = originalVideo.closest('.video-ref');
+            const videoRef = typeof originalVideo.closest === 'function'
+                ? originalVideo.closest('.video-ref')
+                : null;
             if (videoRef) {
                 // Insert overlay as first child of video-ref
                 videoRef.style.position = 'relative';
-                videoRef.insertBefore(overlayVideo, videoRef.firstChild);
+                videoRef.insertBefore(overlayVideo, videoRef.firstChild || null);
 
                 // Pause and mute the live stream (don't remove src - that breaks Twitch)
                 originalVideo.style.visibility = 'hidden';
@@ -399,7 +554,7 @@
                 originalVideo.volume = 0;
                 originalVideo.pause();
                 console.log('[DVR UI] Live stream paused and muted');
-            } else {
+            } else if (originalVideo.parentElement) {
                 // Fallback: insert next to original video
                 originalVideo.parentElement.insertBefore(overlayVideo, originalVideo);
                 originalVideo.style.visibility = 'hidden';
@@ -410,10 +565,41 @@
                 originalVideo.volume = 0;
                 originalVideo.pause();
                 console.log('[DVR UI] Live stream paused and muted (fallback)');
+            } else {
+                console.log('[DVR UI] Original video detached from DOM, aborting VOD switch');
+                dvrState.vodSwitchInProgress = false;
+                dvrState.pendingSeek = null;
+                return false;
             }
 
             dvrState.overlayVideo = overlayVideo;
             dvrState.isVodMode = true;
+            if (initialStartPosition >= 0) {
+                dvrState.pendingVodTime = initialStartPosition;
+            }
+
+            // Clear pendingVodTime once overlayVideo has real metadata & seeks into place
+            overlayVideo.addEventListener('loadedmetadata', () => {
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
+                if (!dvrState.vodSwitchInProgress && Number.isFinite(dvrState.pendingVodTime)) {
+                    const target = clampDvrSeek(dvrState.pendingVodTime, overlayVideo, dvrState.vodDuration || dvrState.totalDuration);
+                    if (Math.abs((overlayVideo.currentTime || 0) - target) > 1) {
+                        overlayVideo.currentTime = target;
+                    }
+                }
+            });
+            overlayVideo.addEventListener('seeked', () => {
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
+                if (overlayVideo.readyState >= 1) {
+                    dvrState.pendingVodTime = null;
+                }
+            });
+            overlayVideo.addEventListener('timeupdate', () => {
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
+                if (overlayVideo.readyState >= 1 && Number.isFinite(dvrState.pendingVodTime) && Math.abs((overlayVideo.currentTime || 0) - dvrState.pendingVodTime) <= 2) {
+                    dvrState.pendingVodTime = null;
+                }
+            });
 
             // Volume guardian - continuously ensure original video stays muted
             // AND keep slider display in sync with overlay volume
@@ -473,7 +659,7 @@
             // Create HLS instance
             const hls = new Hls({
                 enableWorker: true,
-                startPosition: seekTime,
+                startPosition: initialStartPosition,
                 maxBufferLength: 60,
                 maxMaxBufferLength: 120,
             });
@@ -483,20 +669,47 @@
             hls.loadSource(dvrState.vodPlaylistUrl);
             hls.attachMedia(overlayVideo);
 
-            // The live clock can be ahead of the published VOD. Its actual
+            let appliedStartPosition = initialStartPosition;
+            let initialLevelBounded = false;
+
+            // The live clock can be ahead of (or behind) the published VOD. Its actual
             // length becomes known only after the media playlist is loaded.
-            hls.on(Hls.Events.LEVEL_LOADED, function boundInitialSeek(event, data) {
-                if (!Number.isFinite(data.details?.totalduration) || data.details.totalduration <= 0) return;
-                hls.off(Hls.Events.LEVEL_LOADED, boundInitialSeek);
-                const bounded = clampDvrSeek(seekTime, overlayVideo, data.details.totalduration);
-                if (bounded !== seekTime) {
-                    seekTime = bounded;
-                    overlayVideo.currentTime = bounded;
-                    hls.startLoad(bounded);
+            hls.on(Hls.Events.LEVEL_LOADED, (event, data) => {
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
+                const vodDuration = data.details?.totalduration;
+                if (!Number.isFinite(vodDuration) || vodDuration <= 0) return;
+
+                dvrState.vodDuration = vodDuration;
+                if (vodDuration > (dvrState.totalDuration || 0)) {
+                    dvrState.totalDuration = vodDuration;
                 }
+
+                if (initialLevelBounded) return;
+                initialLevelBounded = true;
+
+                const pending = dvrState.pendingSeek;
+                if (pending && pending.mode === 'from-live' && pending.backOffset <= 0) {
+                    switchToLive();
+                    return;
+                }
+
+                const bounded = resolvePendingSeekTime(initialStartPosition, overlayVideo, vodDuration);
+                dvrState.vodSwitchInProgress = false;
+                dvrState.pendingSeek = null;
+                dvrState.pendingVodTime = bounded;
+
+                if (appliedStartPosition < 0 || Math.abs(bounded - appliedStartPosition) > 0.5 || Math.abs((overlayVideo.currentTime || 0) - bounded) > 0.5) {
+                    appliedStartPosition = bounded;
+                    overlayVideo.currentTime = bounded;
+                    if (typeof hls.startLoad === 'function') {
+                        hls.startLoad(bounded);
+                    }
+                }
+                updateDvrUI({ advanceClock: false });
             });
 
             hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
                 console.log('[DVR UI] VOD manifest parsed, levels:', data.levels.length);
 
                 // Default to MAX quality (highest resolution)
@@ -521,13 +734,34 @@
                     dvrState.preferredQuality = bestLevel;
                 }
 
-                // Seek to target time
-                overlayVideo.currentTime = clampDvrSeek(seekTime, overlayVideo);
+                if (initialLevelBounded) return;
+
+                // Seek to best current target time (refined once LEVEL_LOADED reports true VOD duration)
+                const pending = dvrState.pendingSeek;
+                let provisionalTarget = null;
+                if (pending?.mode === 'absolute' && Number.isFinite(pending.time)) {
+                    provisionalTarget = clampDvrSeek(pending.time, overlayVideo);
+                } else if (pending?.mode === 'from-live' && dvrState.totalDuration > 0) {
+                    provisionalTarget = clampDvrSeek(Math.max(0, dvrState.totalDuration - pending.backOffset), overlayVideo);
+                } else if (initialStartPosition >= 0) {
+                    provisionalTarget = clampDvrSeek(initialStartPosition, overlayVideo);
+                }
+
+                if (provisionalTarget !== null) {
+                    appliedStartPosition = provisionalTarget;
+                    dvrState.pendingVodTime = provisionalTarget;
+                    overlayVideo.currentTime = provisionalTarget;
+                }
             });
 
             // Start playback when first fragment loads
             hls.on(Hls.Events.FRAG_LOADED, function onFirstFrag() {
                 hls.off(Hls.Events.FRAG_LOADED, onFirstFrag);
+                if (switchGen !== dvrState.vodSwitchGeneration) return;
+                if (dvrState.vodSwitchInProgress) {
+                    dvrState.vodSwitchInProgress = false;
+                    dvrState.pendingSeek = null;
+                }
                 overlayVideo.play().catch(e => console.log('[DVR UI] Play error:', e));
             });
 
@@ -543,6 +777,7 @@
 
             // Update LIVE button to show we're behind
             updateLiveButton(false);
+            updateDvrUI({ advanceClock: false });
 
             // Force update mute button icon to show unmuted (if overlay has sound)
             setTimeout(() => {
@@ -553,6 +788,10 @@
 
         } catch (e) {
             console.log('[DVR UI] Error switching to VOD:', e);
+            if (switchGen === dvrState.vodSwitchGeneration) {
+                dvrState.vodSwitchInProgress = false;
+                dvrState.pendingSeek = null;
+            }
             return false;
         }
     }
@@ -841,6 +1080,27 @@
     function switchToLive() {
         console.log('[DVR UI] Switching back to live');
 
+        const wasInVodMode = Boolean(
+            dvrState.isVodMode ||
+            dvrState.overlayVideo ||
+            dvrState.hlsInstance ||
+            document.getElementById('dvr-vod-overlay')
+        );
+
+        // Cancel any in-flight live -> VOD transition
+        dvrState.vodSwitchGeneration++;
+        dvrState.vodSwitchInProgress = false;
+        dvrState.pendingSeek = null;
+        dvrState.pendingVodTime = null;
+        dvrState.vodDuration = 0;
+
+        if (!wasInVodMode) {
+            updateLiveButton(true);
+            updateDvrUI({ advanceClock: false });
+            console.log('[DVR UI] Cancelled pending VOD switch, staying on live stream');
+            return;
+        }
+
         // [BUG-03] Detach controls listeners
         if (dvrState.controlsAbortController) {
             dvrState.controlsAbortController.abort();
@@ -894,8 +1154,9 @@
         dvrState.isVodMode = false;
         dvrState.overlayVideo = null;
 
-        // Update LIVE button
+        // Update LIVE button and progress bar immediately
         updateLiveButton(true);
+        updateDvrUI({ advanceClock: false });
         console.log('[DVR UI] Returned to live stream');
     }
 
@@ -1157,7 +1418,7 @@
     }
 
     // Update DVR bar UI
-    function updateDvrUI() {
+    function updateDvrUI(options = {}) {
         const bar = document.getElementById(DVR_BAR_ID);
         if (!bar || !dvrState.enabled) return;
 
@@ -1165,8 +1426,10 @@
         const video = dvrState.isVodMode && dvrState.overlayVideo ? dvrState.overlayVideo : dvrState.videoElement;
         if (!video) return;
 
+        const advanceClock = options?.advanceClock !== false;
+
         // In live mode, increment totalDuration every second (since stream is ongoing)
-        if (!dvrState.isVodMode && dvrState.totalDuration > 0 && !video.paused) {
+        if (advanceClock && !dvrState.isVodMode && !dvrState.vodSwitchInProgress && dvrState.totalDuration > 0 && !video.paused) {
             dvrState.totalDuration += DVR_UPDATE_INTERVAL / 1000; // Add 1 second
         }
 
@@ -1176,41 +1439,29 @@
 
         let displayCurrentTime, displayDuration;
 
-        if (dvrState.isVodMode) {
-            // In VOD mode, use video's actual time
-            displayCurrentTime = video.currentTime || 0;
-            displayDuration = (isFinite(rawDuration) && rawDuration > 0) ? rawDuration : totalDuration;
+        if (dvrState.vodSwitchInProgress && dvrState.pendingSeek) {
+            displayDuration = dvrState.vodDuration || totalDuration;
+            displayCurrentTime = resolvePendingSeekTime(0, dvrState.overlayVideo, displayDuration);
+        } else if (dvrState.isVodMode) {
+            // In VOD mode, use video's effective time (avoid flashing 00:00:00 before metadata)
+            displayCurrentTime = getEffectiveVodTime(video);
+            displayDuration = (isFinite(rawDuration) && rawDuration > 0) ? rawDuration : (dvrState.vodDuration || totalDuration);
         } else {
             // In LIVE mode, video.currentTime is relative to buffer (0-30s)
             // We need to show position relative to stream start
             // displayCurrentTime = totalDuration - (how far behind live we are)
             displayDuration = totalDuration;
+            let delayFromLive = 0;
             if (buffered && buffered.length > 0) {
-                const lastIdx = buffered.length - 1;
-                const latestStart = buffered.start(lastIdx);
-                const bufferedEnd = buffered.end(lastIdx);
-                const currentPos = video.currentTime || 0;
-                if (!video.seeking && !video.ended) {
-                    const isPositionFrozen = dvrState.lastLiveVideoPos !== undefined && Math.abs(currentPos - dvrState.lastLiveVideoPos) < 0.02;
-                    const isBehindDisjointGap = currentPos < latestStart - 0.05 && (video.readyState < 3 || isPositionFrozen);
-                    const isStalledWithLargeLag = !video.paused && (video.readyState < 3 || isPositionFrozen) && (bufferedEnd - currentPos) > 8.5 && bufferedEnd > latestStart + 3.0;
-                    if ((isBehindDisjointGap && bufferedEnd > latestStart + 0.5) || isStalledWithLargeLag) {
-                        const liveTarget = (bufferedEnd - latestStart) > 4.0
-                            ? Math.max(latestStart + 0.1, bufferedEnd - 3.0)
-                            : (latestStart + 0.1);
-                        console.log('[DVR UI] Auto-resuming live edge across ad/buffer gap:', formatTime(liveTarget));
-                        video.currentTime = liveTarget;
-                        if (video.paused && typeof video.play === 'function') {
-                            video.play().catch(() => {});
-                        }
+                try {
+                    const bufferedEnd = buffered.end(buffered.length - 1);
+                    const currentPos = video.currentTime || 0;
+                    if (isFinite(bufferedEnd) && isFinite(currentPos)) {
+                        delayFromLive = Math.max(0, bufferedEnd - currentPos);
                     }
-                }
-                dvrState.lastLiveVideoPos = video.currentTime || 0;
-                const delayFromLive = bufferedEnd - (video.currentTime || 0);
-                displayCurrentTime = Math.max(0, totalDuration - delayFromLive);
-            } else {
-                displayCurrentTime = totalDuration; // Assume at live edge
+                } catch (e) {}
             }
+            displayCurrentTime = Math.max(0, totalDuration - delayFromLive);
         }
 
         // Update time display
@@ -1220,7 +1471,7 @@
         if (totalTimeEl) totalTimeEl.textContent = formatTime(displayDuration);
 
         // Update progress bar
-        const progress = displayDuration > 0 ? (displayCurrentTime / displayDuration) * 100 : 0;
+        const progress = displayDuration > 0 ? Math.max(0, Math.min(100, (displayCurrentTime / displayDuration) * 100)) : 0;
         const playedEl = bar.querySelector('.dvr-progress-played');
         const handleEl = bar.querySelector('.dvr-progress-handle');
         if (playedEl) playedEl.style.width = `${progress}%`;
@@ -1231,7 +1482,7 @@
         if (bufferedEl) {
             if (dvrState.isVodMode && buffered && buffered.length > 0) {
                 const bufferedEnd = buffered.end(buffered.length - 1);
-                const bufferedProgress = displayDuration > 0 ? (bufferedEnd / displayDuration) * 100 : 0;
+                const bufferedProgress = displayDuration > 0 ? Math.max(0, Math.min(100, (bufferedEnd / displayDuration) * 100)) : 0;
                 bufferedEl.style.width = `${bufferedProgress}%`;
             } else {
                 // In live mode, buffer is at the live edge (end of the bar)
@@ -1241,7 +1492,7 @@
 
         // Update live button
         const liveBtn = bar.querySelector('.dvr-live-btn');
-        const isLive = !dvrState.isVodMode && (displayDuration > 0 && (displayDuration - displayCurrentTime) < 10);
+        const isLive = !dvrState.isVodMode && !dvrState.vodSwitchInProgress && (displayDuration > 0 && (displayDuration - displayCurrentTime) < 10);
         if (liveBtn) {
             liveBtn.classList.toggle('behind', !isLive);
             liveBtn.textContent = isLive ? 'LIVE' : 'GO LIVE';
@@ -1308,7 +1559,7 @@
 
     // Go to live
     function goToLive() {
-        if (dvrState.isVodMode) {
+        if (dvrState.isVodMode || dvrState.vodSwitchInProgress) {
             console.log('[DVR UI] Exiting VOD mode, returning to live');
             switchToLive();
         } else {
@@ -1614,7 +1865,7 @@
                     // If seeking to near the end (within 10 seconds of live), just go to live
                     if (dvrState.totalDuration - seekTime < 10) {
                         console.log('[DVR UI] Near live edge, staying on live stream');
-                        if (dvrState.isVodMode) {
+                        if (dvrState.isVodMode || dvrState.vodSwitchInProgress) {
                             switchToLive();
                         }
                         return;
@@ -1713,6 +1964,7 @@
                 }
             }, SHOW_DURATION);
         };
+        dvrState.showDvrBar = showDvrBar;
 
         playerContainer.addEventListener('mousemove', showDvrBar);
         playerContainer.addEventListener('mouseenter', showDvrBar);
@@ -1777,7 +2029,7 @@
                     dvrState.qualityObserver = null;
                 }
                 resetThumbnailPreviewUi();
-                if (dvrState.isVodMode) switchToLive();
+                if (dvrState.isVodMode || dvrState.vodSwitchInProgress) switchToLive();
                 return;
             }
             const channelName = getChannelName();
@@ -1800,7 +2052,7 @@
             }
 
             // [BUG-01] CRITICAL: Revert to live before tearing down previous channel state
-            if (dvrState.isVodMode) {
+            if (dvrState.isVodMode || dvrState.vodSwitchInProgress) {
                 switchToLive();
             }
 
@@ -2005,7 +2257,7 @@
             console.log('[DVR UI] Global URL change detected:', newPath);
 
             // [BUG-01] Immediate return to live on URL transition
-            if (dvrState.isVodMode) {
+            if (dvrState.isVodMode || dvrState.vodSwitchInProgress) {
                 switchToLive();
             }
 
@@ -2037,52 +2289,160 @@
     window.addEventListener('popstate', checkUrlChange);
     // ---------------------------------------
 
-    // Keyboard navigation: Left/Right arrows seek -10s/+10s
-    // Placed outside initDvrBar to prevent multiple bindings if init is called again
+    // Keyboard navigation: Left/Right arrows seek -10s/+10s directly from LIVE or VOD mode.
+    // Placed outside initDvrBar to prevent multiple bindings if init is called again.
+    const KEYBOARD_SEEK_STEP = 10; // seconds
+    const KEYBOARD_REPEAT_THROTTLE_MS = 150;
+    let lastRepeatSeekAt = 0;
+
+    function isEditableElement(el) {
+        if (!el || typeof el !== 'object') return false;
+        const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (el.isContentEditable) return true;
+        if (typeof el.closest === 'function' && el.closest('[contenteditable="true"], [contenteditable=""], [role="textbox"]')) {
+            return true;
+        }
+        if (tag === 'INPUT') {
+            // Do not let Twitch's player volume slider trap arrow keys after adjusting volume
+            const isPlayerVolumeSlider =
+                el.getAttribute?.('data-a-target') === 'player-volume-slider' ||
+                (typeof el.matches === 'function' && el.matches('[data-a-target="player-volume-slider"]'));
+            return !isPlayerVolumeSlider;
+        }
+        return false;
+    }
+
+    function isEditableKeyboardTarget(event) {
+        if (!event) return false;
+        if (isEditableElement(event.target)) return true;
+        if (typeof event.composedPath === 'function') {
+            const path = event.composedPath();
+            if (Array.isArray(path) && path.length > 0 && path[0] !== event.target && isEditableElement(path[0])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function canHandleKeyboardDvr() {
+        if (!dvrState.userEnabled || !dvrState.enabled || !dvrState.vodPlaylistUrl) return false;
+        if (dvrState.isSubscriber === true) return false;
+        if (!isLiveChannelRoute()) return false;
+        // Never hijack Twitch's native DVR/VOD seekbar when present
+        if (!dvrState.isVodMode && !dvrState.vodSwitchInProgress && document.querySelector?.('[data-a-target="player-seekbar"]')) {
+            return false;
+        }
+        return true;
+    }
+
+    function seekByKeyboardStep(deltaSeconds) {
+        if (!Number.isFinite(deltaSeconds) || deltaSeconds === 0) return false;
+
+        // 1. Live -> VOD transition already in progress (loading HLS.js or initial media playlist)
+        if (dvrState.vodSwitchInProgress && dvrState.pendingSeek) {
+            if (dvrState.pendingSeek.mode === 'from-live') {
+                const nextBackOffset = dvrState.pendingSeek.backOffset - deltaSeconds;
+                if (nextBackOffset <= 0) {
+                    console.log('[DVR UI] Keyboard: Cancelled live->VOD switch, staying live');
+                    switchToLive();
+                    revealDvrFeedback();
+                    return true;
+                }
+                dvrState.pendingSeek.backOffset = nextBackOffset;
+                console.log('[DVR UI] Keyboard: Updated pending live rewind offset to -' + nextBackOffset + 's');
+                revealDvrFeedback();
+                return true;
+            }
+            if (dvrState.pendingSeek.mode === 'absolute') {
+                const maxKnown = dvrState.vodDuration || dvrState.totalDuration || 0;
+                const nextTime = Math.max(0, dvrState.pendingSeek.time + deltaSeconds);
+                if (deltaSeconds > 0 && maxKnown > 0 && nextTime >= maxKnown - 2) {
+                    console.log('[DVR UI] Keyboard: Pending seek reached live edge, returning to live');
+                    switchToLive();
+                    revealDvrFeedback();
+                    return true;
+                }
+                dvrState.pendingSeek.time = nextTime;
+                console.log('[DVR UI] Keyboard: Updated pending seek target to', formatTime(nextTime));
+                revealDvrFeedback();
+                return true;
+            }
+        }
+
+        // 2. Already in VOD mode with an active overlay video
+        if (dvrState.isVodMode && dvrState.overlayVideo) {
+            const overlay = dvrState.overlayVideo;
+            const currentPos = getEffectiveVodTime(overlay);
+            const requested = Math.max(0, currentPos + deltaSeconds);
+
+            if (deltaSeconds > 0) {
+                const maxEdge = getPlayableVodEdge(overlay);
+                if (Number.isFinite(maxEdge) && maxEdge > 0 && requested >= maxEdge - 2) {
+                    console.log('[DVR UI] Keyboard seek forward reached VOD edge, returning to live');
+                    switchToLive();
+                    revealDvrFeedback();
+                    return true;
+                }
+            }
+
+            const applied = applyVodOverlaySeek(requested, { resumeIfEnded: true });
+            console.log(
+                '[DVR UI] Keyboard seek',
+                deltaSeconds < 0 ? 'backward' : 'forward',
+                'to',
+                formatTime(applied)
+            );
+            revealDvrFeedback();
+            return true;
+        }
+
+        // 3. Currently watching LIVE: rewind immediately into VOD without requiring a DVR bar click
+        if (deltaSeconds < 0) {
+            const backOffset = Math.abs(deltaSeconds);
+            const initialEstimate = dvrState.totalDuration > 0
+                ? Math.max(0, dvrState.totalDuration - backOffset)
+                : 0;
+            console.log('[DVR UI] Keyboard: Switching from live to VOD (-' + backOffset + 's)');
+            switchToVod(initialEstimate, { fromLiveOffset: backOffset });
+            revealDvrFeedback();
+            return true;
+        }
+
+        // Pressing Right while already LIVE: show DVR feedback (already at live edge)
+        revealDvrFeedback();
+        return true;
+    }
+
+    function handleDvrKeydown(e) {
+        if (!e || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (isEditableKeyboardTarget(e)) return;
+        if (!canHandleKeyboardDvr()) return;
+
+        // Intercept in capture phase so Twitch's player controls / volume slider cannot swallow or react to arrow keys
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        e.stopImmediatePropagation?.();
+
+        if (e.repeat) {
+            const now = Date.now();
+            if (now - lastRepeatSeekAt < KEYBOARD_REPEAT_THROTTLE_MS) return;
+            lastRepeatSeekAt = now;
+        } else {
+            lastRepeatSeekAt = 0;
+        }
+
+        seekByKeyboardStep(e.key === 'ArrowLeft' ? -KEYBOARD_SEEK_STEP : KEYBOARD_SEEK_STEP);
+    }
+
     let hasBoundKeyboardEvent = false;
     function bindKeyboardEvents() {
         if (hasBoundKeyboardEvent) return;
         hasBoundKeyboardEvent = true;
 
-        document.addEventListener('keydown', (e) => {
-            // Don't interfere with input fields
-            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
-
-            // Only handle arrow keys
-            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-
-            // Must have DVR enabled
-            if (!dvrState.enabled || !dvrState.vodPlaylistUrl) return;
-
-            const SEEK_STEP = 10; // seconds
-
-            if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-
-                if (dvrState.isVodMode && dvrState.overlayVideo) {
-                    // Already in VOD mode - seek backward
-                    const newTime = Math.max(0, dvrState.overlayVideo.currentTime - SEEK_STEP);
-                    console.log('[DVR UI] Keyboard seek backward to', formatTime(newTime));
-                    dvrState.overlayVideo.currentTime = newTime;
-                } else {
-                    // On live - switch to VOD at (totalDuration - 10s)
-                    const seekTime = Math.max(0, dvrState.totalDuration - SEEK_STEP);
-                    console.log('[DVR UI] Keyboard: Switching to VOD at', formatTime(seekTime));
-                    switchToVod(seekTime);
-                }
-            } else if (e.key === 'ArrowRight') {
-                e.preventDefault();
-
-                if (dvrState.isVodMode && dvrState.overlayVideo) {
-                    // In VOD mode - seek forward
-                    const maxTime = dvrState.totalDuration || dvrState.overlayVideo.duration || Infinity;
-                    const newTime = Math.min(maxTime, dvrState.overlayVideo.currentTime + SEEK_STEP);
-                    console.log('[DVR UI] Keyboard seek forward to', formatTime(newTime));
-                    dvrState.overlayVideo.currentTime = newTime;
-                }
-                // If on live and pressing right, do nothing (already at live)
-            }
-        });
+        // Capture phase on window guarantees we intercept before Twitch's player keydown handlers
+        window.addEventListener('keydown', handleDvrKeydown, { capture: true });
     }
 
     bindKeyboardEvents();
