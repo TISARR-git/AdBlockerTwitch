@@ -52,19 +52,15 @@ function createMockFmp4Fragment(trackId, baseDecodeTime, is64Bit = false) {
     return buf;
 }
 
-test('Error #4000 Fix 1: cloneAndAdvanceFmp4 advances tfdt decode timestamps across repeated segments without retrograde MSE timestamps', async () => {
+test('Error #4000 Fix 1: cloneAndAdvanceFmp4 advances tfdt monotonically and workerFetch serves zero-drift silent neutral CMAF (never looping streamer audio/video)', async () => {
     const hookCode = extractFn(interceptorSource, 'hookWorkerFetch', 'stripAdSegments');
     const authenticFragment32 = createMockFmp4Fragment(1, 10000000, false);
 
-    let fetchCount = 0;
     const sandbox = {
-        fetch: async (url) => {
-            fetchCount++;
-            return new Response(authenticFragment32.buffer, {
-                status: 200,
-                headers: { 'content-type': 'video/mp4' }
-            });
-        },
+        fetch: async () => new Response(authenticFragment32.buffer, {
+            status: 200,
+            headers: { 'content-type': 'video/mp4' }
+        }),
         Response,
         AdBlockEnabled: true,
         AdSegmentCache: new Map(),
@@ -72,6 +68,7 @@ test('Error #4000 Fix 1: cloneAndAdvanceFmp4 advances tfdt decode timestamps acr
         VodUnlockEnabled: false,
         console: { log() {}, warn() {}, error() {} }
     };
+    sandbox.self = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(`
         ${hookCode}
@@ -79,33 +76,29 @@ test('Error #4000 Fix 1: cloneAndAdvanceFmp4 advances tfdt decode timestamps acr
         this.workerFetch = fetch;
     `, sandbox);
 
-    // 1. Prime lastValidMediaSegment with a genuine live segment
+    // 1. Direct cloneAndAdvanceFmp4 verification on 32-bit tfdt fragment
+    const adv1 = Buffer.from(sandbox._cloneAndAdvanceFmp4({ buffer: authenticFragment32.buffer.slice(authenticFragment32.byteOffset, authenticFragment32.byteOffset + authenticFragment32.byteLength) }, 1));
+    const adv2 = Buffer.from(sandbox._cloneAndAdvanceFmp4({ buffer: authenticFragment32.buffer.slice(authenticFragment32.byteOffset, authenticFragment32.byteOffset + authenticFragment32.byteLength) }, 2));
+    assert.equal(adv1.toString('ascii', 4, 8), 'moof');
+    assert.equal(adv2.toString('ascii', 4, 8), 'moof');
+    const time1 = adv1.readUInt32BE(28);
+    const time2 = adv2.readUInt32BE(28);
+    assert.ok(time1 > 10000000, `First advanced timestamp (${time1}) must advance from original (10000000)`);
+    assert.ok(time2 > time1, `Second advanced timestamp (${time2}) must strictly advance past first (${time1})`);
+
+    // 2. workerFetch ad segments MUST serve silent neutral CMAF (never looping real live-segment-1.mp4!)
     const primeResp = await sandbox.workerFetch('https://video-edge.example/live-segment-1.mp4');
     assert.equal(primeResp.status, 200);
-
-    // Wait for async clone
     await new Promise(r => setTimeout(r, 20));
 
-    // 2. Fetch ad segments which trigger cloneAndAdvanceFmp4
     sandbox.AdSegmentCache.set('https://video-edge.example/ad-seg-1.mp4', Date.now());
     sandbox.AdSegmentCache.set('https://video-edge.example/ad-seg-2.mp4', Date.now());
-
-    const adResp1 = await sandbox.workerFetch('https://video-edge.example/ad-seg-1.mp4');
-    const adBytes1 = Buffer.from(await adResp1.arrayBuffer());
-
-    const adResp2 = await sandbox.workerFetch('https://video-edge.example/ad-seg-2.mp4');
-    const adBytes2 = Buffer.from(await adResp2.arrayBuffer());
-
-    // Both must start with moof
+    const adBytes1 = Buffer.from(await (await sandbox.workerFetch('https://video-edge.example/ad-seg-1.mp4')).arrayBuffer());
+    const adBytes2 = Buffer.from(await (await sandbox.workerFetch('https://video-edge.example/ad-seg-2.mp4')).arrayBuffer());
+    assert.notEqual(adBytes1.length, authenticFragment32.length, 'Ad segment must NEVER repeat cached real live media bytes');
     assert.equal(adBytes1.toString('ascii', 4, 8), 'moof');
     assert.equal(adBytes2.toString('ascii', 4, 8), 'moof');
-
-    // Decode timestamps must strictly advance
-    const time1 = adBytes1.readUInt32BE(28);
-    const time2 = adBytes2.readUInt32BE(28);
-
-    assert.ok(time1 > 10000000, `First repeated segment timestamp (${time1}) must be advanced from original (10000000)`);
-    assert.ok(time2 > time1, `Second repeated segment timestamp (${time2}) must be strictly greater than first (${time1})`);
+    assert.ok(readMoofMetadata(adBytes2)[0].tfdt > readMoofMetadata(adBytes1)[0].tfdt, 'Consecutive neutral ad segments must strictly advance tfdt');
 });
 
 
@@ -209,16 +202,48 @@ test('Error #4000 Fix 3: No fake shielded_token fabricated and only genuine GQL 
     assert.ok(!interceptorSource.includes('"signature": "shielded_token"'), 'No fake signature: shielded_token permitted');
 });
 
-test('Error #4000 Fix 4: adRecovery.reload performs seamless transition without tearing down player instance via setSrc', () => {
+test('Error #4000 Fix 4: adRecovery.reload keeps buffering reloads gentle (no setSrc) and uses setSrc ONLY on terminal Error / dead detached MSE hardReset', () => {
     const reloadSection = interceptorSource.slice(
         interceptorSource.indexOf('const adRecovery = createAdRecoveryController({'),
         interceptorSource.indexOf('let lastTwitchPlayerReloadTime = 0;')
     );
 
-    // Verify setSrc is NOT invoked inside adRecovery.reload
-    assert.ok(!reloadSection.includes('setSrc'), 'adRecovery.reload must not invoke destructive setSrc');
-    assert.ok(reloadSection.includes('TriggeredPlayerReload'), 'Must signal worker playlist refresh');
-    assert.ok(reloadSection.includes('player.play'), 'Must resume player playback');
+    let setSrcCalls = [];
+    let playCalls = 0;
+    const posted = [];
+    const mockPlayer = {
+        core: { state: { path: 'https://usher.ttvnw.net/api/v2/channel/hls/kaydop.m3u8' } },
+        getHTMLVideoElement: () => ({ paused: false, currentTime: 10, buffered: { length: 1, start: () => 0, end: () => 12 } }),
+        getState: () => 'Buffering',
+        isPaused: () => false,
+        play: () => { playCalls++; }
+    };
+    const mockState = {
+        props: { content: { type: 'live' } },
+        setSrc: (opts) => setSrcCalls.push(opts)
+    };
+    const ctx = vm.createContext({
+        Date, URL, AdBlockEnabled: true, isActivelyStrippingAds: false, isServingNeutralMedia: false,
+        neutralMediaChannel: '', playerForMonitoringBuffering: { player: mockPlayer, state: mockState },
+        document: { querySelector: () => null }, window: { location: { pathname: '/kaydop' } },
+        console: { info() {} }, getPlayerAndState: () => ({ player: mockPlayer, state: mockState }),
+        postTwitchWorkerMessage: (key, value) => posted.push({ key, value }),
+        createAdRecoveryController: (opts) => opts
+    });
+    vm.runInContext(`${reloadSection}\nthis._opts = adRecovery;`, ctx);
+
+    // 1. Gentle buffering reload (hardReset: false) must NEVER invoke setSrc and must send soft TriggeredPlayerReload
+    ctx._opts.reload({ hardReset: false, reason: 'buffering-stall' });
+    assert.equal(setSrcCalls.length, 0, 'Gentle buffering reload must NOT invoke setSrc');
+    assert.equal(playCalls, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ key: 'TriggeredPlayerReload', value: { isNewMediaPlayerInstance: false } }]);
+
+    // 2. Hard reset (terminal Error #3000 / detached MSE) MUST reset worker caches and invoke setSrc cleanly
+    posted.length = 0;
+    ctx._opts.reload({ hardReset: true, reason: 'terminal-error' });
+    assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{ key: 'TriggeredPlayerReload', value: { isNewMediaPlayerInstance: true } }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(setSrcCalls)), [{ isNewMediaPlayerInstance: false, refreshAccessToken: true }]);
+    assert.equal(playCalls, 2);
 });
 
 test('Error #4000 Root Cause 2B: neutralTsBase64 is 188-byte aligned 1080p H.264 + AAC MPEG-TS with >= 0.5s duration', () => {
@@ -329,7 +354,11 @@ function readMoofMetadata(buf) {
                     while (scan + 8 <= inner + ssz) {
                         const lsz = buf.readUInt32BE(scan);
                         const ltp = buf.toString('ascii', scan + 4, scan + 8);
-                        if (ltp === 'tfdt') tfdt = buf.readUInt32BE(scan + 12);
+                        if (ltp === 'tfdt') {
+                            tfdt = buf[scan + 8] === 1
+                                ? Number(buf.readBigUInt64BE(scan + 12))
+                                : buf.readUInt32BE(scan + 12);
+                        }
                         scan += lsz;
                     }
                 }
@@ -430,18 +459,13 @@ test('Error #4000 Fix 6: Two-pass cloneAndAdvanceFmp4 advances multi-moof Twitch
         VodUnlockEnabled: false,
         console: { log() {}, warn() {}, error() {} }
     };
+    sandbox.self = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(`${hookCode}; hookWorkerFetch(); this.workerFetch = fetch;`, sandbox);
 
-    // Prime live multi-moof segment
-    await sandbox.workerFetch('https://edge.example/live-multi.mp4');
-    await new Promise(r => setTimeout(r, 20));
-
-    sandbox.AdSegmentCache.set('https://edge.example/ad-1.mp4', Date.now());
-    sandbox.AdSegmentCache.set('https://edge.example/ad-2.mp4', Date.now());
-
-    const rep1 = Buffer.from(await (await sandbox.workerFetch('https://edge.example/ad-1.mp4')).arrayBuffer());
-    const rep2 = Buffer.from(await (await sandbox.workerFetch('https://edge.example/ad-2.mp4')).arrayBuffer());
+    const segObj = { buffer: multiMoofLive.buffer.slice(multiMoofLive.byteOffset, multiMoofLive.byteOffset + multiMoofLive.byteLength) };
+    const rep1 = Buffer.from(sandbox._cloneAndAdvanceFmp4(segObj, 1));
+    const rep2 = Buffer.from(sandbox._cloneAndAdvanceFmp4(segObj, 2));
     const meta1 = readMoofMetadata(rep1);
     const meta2 = readMoofMetadata(rep2);
 
@@ -1104,10 +1128,10 @@ test('Error #4000 Fix 19: Per-variant ActiveBackupPlayerType in stabilizeSourceB
     const si = w.StreamInfos.pervar;
     const vs1080 = si.variantStates.get('https://weaver.example/v1080.m3u8');
     const vs1440 = si.variantStates.get('https://weaver.example/v1440.m3u8');
-    assert.equal(vs1080.activeBackupPlayerType, 'embed-anonymous', '1080p variant must keep its backup player type');
+    assert.equal(vs1080.activeBackupPlayerType, 'popout-anonymous', '1080p variant must keep its backup player type');
     assert.equal(vs1440.activeBackupPlayerType, null, '1440p original variant must remain original');
     assert.equal(vs1440.nativeSourceMapTag, '#EXT-X-MAP:URI="https://orig.example/orig_1440_map.mp4"', '1440p original variant must record its own nativeSourceMapTag even when another variant used backup');
-    assert.equal(si.playlistTimelines.get('https://weaver.example/v1080.m3u8').source, 'embed-anonymous');
+    assert.equal(si.playlistTimelines.get('https://weaver.example/v1080.m3u8').source, 'popout-anonymous');
     assert.equal(si.playlistTimelines.get('https://weaver.example/v1440.m3u8').source, 'original');
 });
 
@@ -2206,6 +2230,129 @@ test('Hardening Fix 3: Expanded backup per-request timeout (2000ms) and authenti
     const budgetRes = await budgetCtx.fetchBackupPlaylist(budgetStream, 'https://edge.example/main.m3u8', async () => new Response('404', { status: 404 }));
     assert.equal(budgetRes, null);
     assert.equal(waveProbes, 1, 'Must skip doomed late parallel waves when <350ms remain in 3600ms budget');
+});
+
+test('Gotaga 1440p60 Cold-Start Fix: filters merged 1440p60 from com.amazon.ivs.unavailable-media, keeps UsherUrl clean, buffers 2 preroll segments on 4-seg TARGETDURATION:5, and never blocks 1440p polls during swap cooldown', async () => {
+    // Part A: mergeHighResVariantsIntoMaster removes merged 1440p60 from com.amazon.ivs.unavailable-media and keeps UsherUrl clean on site-native fallback
+    const unavailablePayload = Buffer.from(JSON.stringify([
+        {
+            'STABLE-VARIANT-ID': '1440p60',
+            'IVS_NAME': '1440p60',
+            'BANDWIDTH': 9528639,
+            'CODECS': 'hev1.1.6.L150.B0.0.0.0.0.0,mp4a.40.2',
+            'RESOLUTION': '2560x1440',
+            'FILTER_REASONS': ['FR_CODEC_NOT_REQUESTED'],
+            'AUTHORIZATION_REASONS': ['AUTHZ_NOT_LOGGED_IN'],
+            'FRAME-RATE': 60
+        },
+        {
+            'STABLE-VARIANT-ID': 'ertmpaudio1',
+            'IVS_NAME': 'ertmpaudio1',
+            'BANDWIDTH': 160000,
+            'CODECS': 'mp4a.40.2',
+            'RESOLUTION': '',
+            'FILTER_REASONS': ['FR_AUDIO_DISALLOWED'],
+            'AUTHORIZATION_REASONS': [],
+            'FRAME-RATE': 0
+        }
+    ])).toString('base64');
+
+    const ps4AnonGotagaMaster = [
+        '#EXTM3U',
+        '#EXT-X-SESSION-DATA:DATA-ID="TRANSCODESTACK",VALUE="Custom:2_Source_Max_1440p60_Total_14000000:9_Transcode_Max_1080p60_Total_17596000"',
+        '#EXT-X-SESSION-DATA:DATA-ID="CHANNEL-METADATA",VALUE="multitrack_video,multigroup_video"',
+        `#EXT-X-SESSION-DATA:DATA-ID="com.amazon.ivs.unavailable-media",VALUE="${unavailablePayload}"`,
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60"',
+        'https://edge.example/gotaga_ps4_1080p60.m3u8'
+    ].join('\n');
+
+    const nativeGotagaMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=12500000,RESOLUTION=2560x1440,CODECS="hev1.1.6.L150.90.0.0.0.0.0,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1440p60",IVS-NAME="1440p60"',
+        'https://edge.example/gotaga_auth_1440p60.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8042999,RESOLUTION=1920x1080,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,STABLE-VARIANT-ID="1080p60",IVS-NAME="1080p60"',
+        'https://edge.example/gotaga_auth_1080p60.m3u8'
+    ].join('\n');
+
+    const gotaga4SegPreroll = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:6',
+        '#EXT-X-TARGETDURATION:5',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",DURATION=30.000,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"',
+        '#EXT-X-DISCONTINUITY',
+        '#EXT-X-MAP:URI="https://cdn.example/gotaga_ad_init.mp4?dna=1"',
+        '#EXTINF:2.000,Amazon|2474283100495.0',
+        'https://cdn.example/gotaga_ad_0.mp4?dna=1',
+        '#EXTINF:2.000,Amazon|2474283100495.0',
+        'https://cdn.example/gotaga_ad_1.mp4?dna=1',
+        '#EXTINF:2.000,Amazon|2474283100495.0',
+        'https://cdn.example/gotaga_ad_2.mp4?dna=1',
+        '#EXTINF:2.000,Amazon|2474283100495.0',
+        'https://cdn.example/gotaga_ad_3.mp4?dna=1'
+    ].join('\n');
+
+    let slowBackupCalled = 0;
+    const w = createWorkerFetchSandbox(async (u, opts) => {
+        const s = String(u);
+        if (s.includes('gql.twitch.tv/gql')) {
+            const body = JSON.parse(opts.body);
+            if (body.variables.platform === 'ps4') {
+                return new Response(JSON.stringify({
+                    data: { streamPlaybackAccessToken: { value: JSON.stringify({ user_id: null, maximum_resolution: 'FULL_HD' }), signature: 'sig_ps4_anon' } }
+                }), { status: 200 });
+            }
+            // Simulate slow backup GQL probe (1200ms) if fetchBackupPlaylist were ever awaited synchronously
+            slowBackupCalled++;
+            await new Promise(r => setTimeout(r, 1200));
+            return new Response('{}', { status: 500 });
+        }
+        if (s.includes('usher.ttvnw.net')) {
+            if (s.includes('sig_ps4_anon')) return new Response(ps4AnonGotagaMaster, { status: 200 });
+            if (s.includes('sig=native_gotaga')) return new Response(nativeGotagaMaster, { status: 200 });
+        }
+        if (s.includes('gotaga_auth_1440p60.m3u8')) {
+            return new Response(gotaga4SegPreroll, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    }, { AuthorizationHeader: undefined });
+
+    const nativeTok = encodeURIComponent(JSON.stringify({
+        player_type: 'site', platform: 'web', user_id: 999, subscriber: false, hide_ads: false, maximum_resolution: 'QUAD_HD'
+    }));
+    const rawGotagaUsher = `https://usher.ttvnw.net/api/v2/channel/hls/gotaga.m3u8?allow_source=true&fast_bread=true&supported_codecs=av1,h265,h264&play_session_id=ps_dirty&acmb=acmb_dirty&include_unavailable=true&player_type=site&platform=web&token=${nativeTok}&sig=native_gotaga`;
+
+    const masterResp = await w.workerFetch(rawGotagaUsher);
+    const mergedMaster = await masterResp.text();
+
+    // 1. unavailable-media must NOT list 1440p60 anymore, while preserving ertmpaudio1
+    const unavailMatch = mergedMaster.match(/DATA-ID="com\.amazon\.ivs\.unavailable-media",VALUE="([^"]+)"/);
+    assert.ok(unavailMatch, 'Remaining unavailable entry (ertmpaudio1) should stay valid');
+    const decodedUnavail = JSON.parse(Buffer.from(unavailMatch[1], 'base64').toString('utf8'));
+    assert.equal(decodedUnavail.some(x => x['STABLE-VARIANT-ID'] === '1440p60' || x.RESOLUTION === '2560x1440'), false,
+        'Merged 1440p60 variant must be filtered out of com.amazon.ivs.unavailable-media');
+    assert.equal(decodedUnavail.length, 1);
+    assert.equal(decodedUnavail[0]['STABLE-VARIANT-ID'], 'ertmpaudio1');
+
+    // 2. StreamInfos.gotaga.UsherUrl must NOT be polluted by site-native play_session_id / acmb / player_type=site
+    const savedUsher = new URL(w.StreamInfos.gotaga.UsherUrl);
+    for (const dirtyParam of ['play_session_id', 'acmb', 'include_unavailable', 'player_type']) {
+        assert.equal(savedUsher.searchParams.has(dirtyParam), false, `StreamInfos.UsherUrl must not retain ${dirtyParam}`);
+    }
+
+    // 3. 4-segment Gotaga preroll (TARGETDURATION:5) must keep 2 segments (3.84s buffer) instead of starving on 1 segment (1.92s)
+    const poll1Text = await (await w.workerFetch('https://edge.example/gotaga_auth_1440p60.m3u8')).text();
+    const poll1Segs = poll1Text.split('\n').filter(l => l.startsWith('https://cdn.example/gotaga_ad_'));
+    assert.equal(poll1Segs.length, 2, '4-segment preroll must emit 2 segments so buffer exceeds IVS startup threshold');
+    assert.ok(poll1Text.includes('#EXT-X-MEDIA-SEQUENCE:2'));
+
+    // 4. Even if highResSwapDeclinedUntil cooldown is active, 1440p60 poll must return immediately without blocking on doomed 20-profile backup search
+    w._dispatchMessage({ key: 'HighResSwapDeclined', value: { channel: 'gotaga', permanent: false } });
+    const t0 = Date.now();
+    const poll2Text = await (await w.workerFetch('https://edge.example/gotaga_auth_1440p60.m3u8')).text();
+    const elapsedMs = Date.now() - t0;
+    assert.ok(poll2Text.includes('#EXTM3U'));
+    assert.ok(elapsedMs < 250, `1440p60 poll under swap cooldown must never block synchronously on doomed backup probes (took ${elapsedMs}ms)`);
 });
 
 

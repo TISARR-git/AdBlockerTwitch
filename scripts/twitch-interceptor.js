@@ -347,9 +347,15 @@
         scope.AdSignifier = 'stitched';
         scope.ClientID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
         scope.BackupPlayerTypes = [
-            'embed',
             'popout',
+            { playerType: 'site', platform: 'ps4' },
             'frontpage',
+            'channel_home_live',
+            'channel_home_carousel',
+            { playerType: 'site', platform: 'android' },
+            { playerType: 'site', platform: 'ios' },
+            { playerType: 'site', platform: 'tv' },
+            'embed',
             'thunderdome'
         ];
         scope.HasTriggeredPlayerReload = false;
@@ -510,6 +516,18 @@
             '#EXT-X-STREAM-INF:BANDWIDTH=1327200,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=30.000,SCORE=8.00,STABLE-VARIANT-ID="480p30",IVS-NAME="480p30",IVS-VARIANT-SOURCE="source"',
             `https://usher.ttvnw.net/api/v2/channel/hls/${ch}.m3u8?shield_variant=480p30`
         ].join('\n');
+    }
+
+    function playlistHasAdTags(textStr) {
+        if (!textStr || typeof textStr !== 'string') return false;
+        const signifier = (typeof AdSignifier !== 'undefined' && AdSignifier) ? AdSignifier : 'stitched';
+        const hasNonLiveSegment = /#EXTINF:[0-9.]+,(?:stitched[^,]*|commercial|ad\b|amazon(?:\||$|\b))/i.test(textStr);
+        return textStr.includes(signifier) ||
+            textStr.includes('#EXT-X-CUE-OUT') ||
+            /#EXT-X-DATERANGE:[^\r\n]*(?:(?:CLASS|ID)="[^"]*\b(?:ad|ads|commercial|preroll|midroll|postroll|adbreak)\b|SCTE35-)/i.test(textStr) ||
+            textStr.includes('X-TV-TWITCH-AD') ||
+            hasNonLiveSegment ||
+            (typeof SimulatedAdsDepth !== 'undefined' && SimulatedAdsDepth > 0);
     }
 
     let isActivelyStrippingAds = false;
@@ -695,6 +713,7 @@
                     }
                     ${(typeof cleanResponseHeaders === 'function' ? cleanResponseHeaders.toString() : '')}
                     ${(typeof createFallbackMasterPlaylist === 'function' ? createFallbackMasterPlaylist.toString() : '')}
+                    ${(typeof playlistHasAdTags === 'function' ? playlistHasAdTags.toString() : '')}
                     ${stripAdSegments.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
@@ -746,13 +765,39 @@
                             }
                         } else if (e.data.key == 'UpdateSettings') {
                             if (e.data.value) {
-                                if (typeof e.data.value.adBlockEnabled !== 'undefined') AdBlockEnabled = e.data.value.adBlockEnabled !== false;
+                                if (typeof e.data.value.adBlockEnabled !== 'undefined') {
+                                    AdBlockEnabled = e.data.value.adBlockEnabled !== false;
+                                    if (!AdBlockEnabled && typeof self._stopHighResCleanPoll === 'function') {
+                                        self._stopHighResCleanPoll('adblock-disabled');
+                                    }
+                                }
                                 if (typeof e.data.value.vodUnlockEnabled !== 'undefined') VodUnlockEnabled = e.data.value.vodUnlockEnabled !== false;
+                            }
+                        } else if (e.data.key == 'CancelHighResPoll') {
+                            if (typeof self._stopHighResCleanPoll === 'function') {
+                                self._stopHighResCleanPoll('main-cancelled');
+                            }
+                        } else if (e.data.key == 'HighResSwapDeclined') {
+                            if (typeof self._stopHighResCleanPoll === 'function') {
+                                self._stopHighResCleanPoll('swap-declined');
+                            }
+                            const declCh = (e.data.value && e.data.value.channel) ? String(e.data.value.channel).toLowerCase() : (typeof ActiveWorkerChannel !== 'undefined' ? String(ActiveWorkerChannel).toLowerCase() : '');
+                            const isPermanentDecline = Boolean(e.data.value && e.data.value.permanent === true);
+                            if (declCh && typeof StreamInfos !== 'undefined' && StreamInfos[declCh]) {
+                                if (isPermanentDecline) {
+                                    StreamInfos[declCh].highResSwapDeclined = true;
+                                } else {
+                                    StreamInfos[declCh].highResSwapDeclinedUntil = Date.now() + 15000;
+                                }
+                                StreamInfos[declCh].highResSwapActive = false;
                             }
                         } else if (e.data.key == 'TriggeredPlayerReload') {
                             const isNewPlayerInstance = Boolean(e.data.value && e.data.value.isNewMediaPlayerInstance === true);
                             if (isNewPlayerInstance) {
                                 HasTriggeredPlayerReload = true;
+                                if (typeof self._stopHighResCleanPoll === 'function') {
+                                    self._stopHighResCleanPoll('player-reload');
+                                }
                                 if (typeof self._resetChannelMediaCaches === 'function') {
                                     self._resetChannelMediaCaches(typeof ActiveWorkerChannel !== 'undefined' ? ActiveWorkerChannel : '');
                                 }
@@ -793,7 +838,7 @@
                     if (!e.data) return;
                     if (e.data.key == 'AdBlockDiagnostic') {
                         console.info('[TwitchAdBlocker Diagnostic]', e.data.event, e.data.error || '', e.data.timeline ? JSON.stringify(e.data.timeline) : '', e.data.rendition ? JSON.stringify(e.data.rendition) : '');
-                        if (e.data.event === 'ad-gap' && e.data.channel) adRecovery.noteGap(e.data.channel);
+                        if ((e.data.event === 'ad-gap' || e.data.event === 'backup-active') && e.data.channel) adRecovery.noteGap(e.data.channel);
                     } else if (e.data.key == 'RequestNativeToken') {
                         if (e.data.channel) {
                             const ch = e.data.channel.toLowerCase();
@@ -833,17 +878,37 @@
                         if (typeof window !== 'undefined' && window.postMessage) {
                             window.postMessage({ type: 'TWITCH_ADBLOCK_AD_BLOCKED' }, '*');
                         }
+                    } else if (e.data.key == 'SwapToCleanQuality') {
+                        if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleSwapToClean === 'function') {
+                            try {
+                                const swapped = highResQualitySwap.handleSwapToClean({
+                                    channel: e.data.channel || '',
+                                    cleanHint: e.data.cleanHint || null
+                                });
+                                if (swapped && e.data.channel && typeof adRecovery !== 'undefined' && typeof adRecovery.noteGap === 'function') {
+                                    adRecovery.noteGap(e.data.channel);
+                                }
+                            } catch {}
+                        }
+                    } else if (e.data.key == 'RestoreHighResQuality') {
+                        if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleRestore === 'function') {
+                            try {
+                                const restored = highResQualitySwap.handleRestore({
+                                    channel: e.data.channel || '',
+                                    reason: e.data.reason || 'ad-break-ended'
+                                });
+                                if (restored && e.data.channel && typeof adRecovery !== 'undefined' && typeof adRecovery.noteGap === 'function') {
+                                    adRecovery.noteGap(e.data.channel);
+                                }
+                            } catch {}
+                        }
                     } else if (e.data.key == 'UpdateAdBlockBanner') {
                         if (typeof e.data.isStrippingAdSegments !== 'undefined') {
                             const nextStripping = Boolean(e.data.isStrippingAdSegments);
                             const bannerChannel = e.data.channel ? String(e.data.channel).toLowerCase() : '';
                             const prevAdChannel = (typeof adStrippingChannel !== 'undefined') ? adStrippingChannel : '';
                             const sameChannel = !bannerChannel || !prevAdChannel || bannerChannel === prevAdChannel;
-                            const startedStripping = nextStripping && (!isActivelyStrippingAds || (bannerChannel && prevAdChannel !== bannerChannel));
                             const endedStripping = isActivelyStrippingAds && !nextStripping && sameChannel;
-                            if (startedStripping && typeof resetPostAdContiguousHealState === 'function') {
-                                resetPostAdContiguousHealState();
-                            }
                             if (endedStripping && typeof lastAdStrippingEndedTime !== 'undefined') {
                                 lastAdStrippingEndedTime = Date.now();
                             }
@@ -869,9 +934,6 @@
                         const sameChannel = !nextChannel || !prevNeutralChannel || nextChannel === prevNeutralChannel;
                         const startedNeutral = nextActive && Boolean(nextChannel) && (!prevServingNeutral || prevNeutralChannel !== nextChannel);
                         const endedNeutral = prevServingNeutral && !nextActive && sameChannel;
-                        if (startedNeutral && typeof resetPostAdContiguousHealState === 'function') {
-                            resetPostAdContiguousHealState();
-                        }
                         if (endedNeutral && typeof lastNeutralMediaEndedTime !== 'undefined') {
                             lastNeutralMediaEndedTime = Date.now();
                         }
@@ -908,7 +970,9 @@
                     if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = false;
                     if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
                     if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = '';
-                    if (typeof resetPostAdContiguousHealState === 'function') resetPostAdContiguousHealState();
+                    if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.reset === 'function') {
+                        highResQualitySwap.reset();
+                    }
                 }
                 return super.terminate();
             }
@@ -981,8 +1045,8 @@
             ].join('\n');
         }
 
-        // Neutral MPEG-TS segment (2444 bytes: 13 packets of 188 bytes with valid PAT, PMT, 1920x1080 AVC video 0.5s, and 48kHz AAC audio)
-        const neutralTsBase64 = 'R0AREABC8CUAAcEAAP8B/wAB/IAUSBIBBkZGbXBlZwlTZXJ2aWNlMDF3fEPK//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9HQAAQAACwDQABwQAAAAHwACqxBLL//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0dQABAAArAXAAHBAADhAfAAD+EA8AAb4QHwAEAEMyv/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////R0EBMAdQAAB+zH4AAAAB4AAAgIAFIQAH52EAAAABCfAAAAABZ01AKNoB4AiflwEQAAADABAAAAMAgPGDKgAAAAFo7wGUsgAAAWWIhD/we+IDzBp+/o2NAAADAAADAAADAAADAAFXSIWKAyq2AAADAAADAAMYAAADAyQAAAMDiAAAAwP4AAAEyAAACGgAABAQAAAYoAAAOwAAAwAAAwAAAwAAAwAAAwAAAwAAAwAAAwAAAwAAAwAAAwAAAwBHAQERAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAAMAAEcBATJNAP////////////////////////////////////////////////////////////////////////////////////////////////////8DAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAEBR0AAEQAAsA0AAcEAAAAB8AAqsQSy//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9HUAARAAKwFwABwQAA4QHwAA/hAPAAG+EB8ABABDMr/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0dBATNiEAAAqr5+AP////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////8AAAHgAACAgAUhAAmXKQAAAAEJ8AAAAAFBmiY/AAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAKCR0EAMAFAAAABwAD2gIAFIQAH2GH/8UyAA9/83gIATGF2YzYxLjIyLjEwMABCIAjBGDj/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CFHAQAxcQD/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////EARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHEdBADJBQP////////////////////////////////////////////////////////////////////////////////////8AAAHAAHCAgAUhAAnXYf/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwcRx//EP////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////8=';
+        // Neutral MPEG-TS segment (0.640000s exact zero-drift: 30 x 48kHz AAC frames = 57600 ticks, 8 x 1080p H.264 frames = 57600 ticks; 3x = 1.920000s)
+        const neutralTsBase64 = 'R0AREABC8CUAAcEAAP8B/wAB/IAUSBIBBkZGbXBlZwlTZXJ2aWNlMDF3fEPK//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9HQAAQAACwDQABwQAAAAHwACqxBLL//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0dQABAAArAXAAHBAADhAfAAD+EA8AAb4QHwAEAEMyv/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////R0EBMAdQAAB7DH4AAAAB4AAAgIAFIQAH2GEAAAABCfAAAAABZ0LAKtoB4AiflwEQAAADACAAAAMDKPGDKgAAAAFozgGXIAAAAQYF//9L3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjQgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0LmhHAQERdG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MSBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MDowIG1lPWRpYSBzdWJtZT0wIHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0wIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaEcBARJyb21hX3FwX29mZnNldD0wIHRocmVhZHM9MTYgbG9va2FoZWFkX3RocmVhZHM9MTYgc2xpY2VkX3RocmVhZHM9MSBzbGljZXM9MTYgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD04IGtleWludF9taW49MSBzRwEBE2NlbmVjdXQ9MCBpbnRyYV9yZWZyZXNoPTAgcmM9Y3JmIG1idHJlZT0wIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTAAgAAAAWWIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5ORHAQEU5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666660cBARWuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAAAFlAPCIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkRwEBFuTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666665HAQEXuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuukcBARjrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrwAAABZQAhyIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5ORwEBGU5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666665HAQEauuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAABZQAwyIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkcBARtOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk66666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666RwEBHOuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAABZQA/yIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5HAQEdTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666660cBAR6uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuRwEBH7rrrwAAAWUAE7IiEO8mKAAVk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuutHAQEQrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrkcBARG666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666668AAAAFlABhiIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTRwEBEpOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666665HAQETuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAAABZQAcIiIQ7yYoABWTk5OTk0cBARSTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuRwEBFbrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrpHAQEW6666666666666666666668AAAAFlAB/iIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrkcBARe66666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666RwEBGOuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAAABZQAI6IiEO8mKAAVk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5ORHAQEZ5OTrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrkcBARq6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666668AAAAWUARwEBGwoUiIQ7yYoABWTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk666666666666666666666666666666666666666666666666666666666666666666666666665HAQEcuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuukcBAR3rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrwAAABZQALBIiEO8mKAAVk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OuuuuuuuuuuuuuuuuuuuuuuuuuuRwEBHrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrpHAQEf66666666666666666666666666666666666666666666666666666666666666666666666666666666666666668AAAAWUAC/SIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5EcBARDk5OTk5OTk5OTk5OTk5OTk66666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666RwEBEeuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAAAFlAAzkiIQ7yYoABWTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5ORHAQES5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuukcBARPrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrRwEBFK66666666666666666666666666666666666666666666666666666666668AAAAWUADhCIhDvJigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTrrrrrrrpHAQEV666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666660cBARauuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuvAAAAFlAA8AiIQ7yYoABWTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkRwEBF+Tk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuutHAQE4QgD//////////////////////////////////////////////////////////////////////////////////////666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666668EdBATkHEAAAiRx+AAAAAeAAAICABSEACRChAAAAAQnwAAAAAUGaIDLwDwwAAAFBAPCaIDLwBLMAAAFBACHJogMvAPDAAAABQQAwyaIDLwDwwAAAAUEAP8miAy8A8MAAAAFBABOyaIDLwBLMAAABQQAYYmiAy8A8MAAAAUEAHCJogMvAPDAAAAFBAB/iaIDLwDwwAAABQQAI6JogMvAEswAAAUEAChSaIDLwDwwAAAFBAAsEmiAy8A8MAAABRwEBOoYA/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0EAC/SaIDLwDwwAAAFBAAzkmiAy8ASzAAABQQAOEJogMvAPDAAAAUEADwCaIDLwDwxHQQE7BxAAAJcsfgAAAAHgAACAgAUhAAlI4QAAAAEJ8AAAAAFBmkAy8A8MAAABQQDwmkAy8ASzAAABQQAhyaQDLwDwwAAAAUEAMMmkAy8A8MAAAAFBAD/JpAMvAPDAAAABQQATsmkAy8ASzAAAAUEAGGJpAMvAPDAAAAFBABwiaQDLwDwwAAABQQAf4mkAy8A8MAAAAUEACOiaQDLwBLMAAAFBAAoUmkAy8A8MAAABQQALBJpAMvAPDAAAAUcBATyGAP////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9BAAv0mkAy8A8MAAABQQAM5JpAMvAEswAAAUEADhCaQDLwDwwAAAFBAA8AmkAy8A8MR0AREQBC8CUAAcEAAP8B/wAB/IAUSBIBBkZGbXBlZwlTZXJ2aWNlMDF3fEPK//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9HQAARAACwDQABwQAAAAHwACqxBLL//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0dQABEAArAXAAHBAADhAfAAD+EA8AAb4QHwAEAEMyv/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////R0EBPQcQAAClPH4AAAAB4AAAgIAFIQAJgSEAAAABCfAAAAABQZpgNvAPDAAAAUEA8JpgNvAEswAAAUEAIcmmA28A8MAAAAFBADDJpgNvAPDAAAABQQA/yaYDbwDwwAAAAUEAE7JpgNvAEswAAAFBABhiaYDbwDwwAAABQQAcImmA28A8MAAAAUEAH+JpgNvAPDAAAAFBAAjommA28ASzAAABQQAKFJpgNvAPDAAAAUEACwSaYDbwDwwAAAFHAQE+hgD/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////QQAL9JpgNvAPDAAAAUEADOSaYDbwBLMAAAFBAA4QmmA28A8MAAABQQAPAJpgNvAPDEdBAT8HEAAAs0x+AAAAAeAAAICABSEACblhAAAAAQnwAAAAAUGagDbwDwwAAAFBAPCagDbwBLMAAAFBACHJqANvAPDAAAABQQAwyagDbwDwwAAAAUEAP8moA28A8MAAAAFBABOyagDbwBLMAAABQQAYYmoA28A8MAAAAUEAHCJqANvAPDAAAAFBAB/iagDbwDwwAAABQQAI6JqANvAEswAAAUEAChSagDbwDwwAAAFBAAsEmoA28A8MAAABRwEBMIYA/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0EAC/SagDbwDwwAAAFBAAzkmoA28ASzAAABQQAOEJqANvAPDAAAAUEADwCagDbwDwxHQQAwAUAAAAHAAOWAgAUhAAfYYf/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjEcBADGCAP///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////xz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwcR0EBMQcQAADBXH4AAAAB4AAAgIAFIQAJ8aEAAAABCfAAAAABQZqgNvAPDAAAAUEA8JqgNvAEswAAAUEAIcmqA28A8MAAAAFBADDJqgNvAPDAAAABQQA/yaoDbwDwwAAAAUEAE7JqgNvAEswAAAFBABhiaoDbwDwwAAABQQAcImqA28A8MAAAAUEAH+JqgNvAPDAAAAFBAAjomqA28ASzAAABQQAKFJqgNvAPDAAAAUEACwSaoDbwDwwAAAFHAQEyhgD/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////QQAL9JqgNvAPDAAAAUEADOSaoDbwBLMAAAFBAA4QmqA28A8MAAABQQAPAJqgNvAPDEdAERIAQvAlAAHBAAD/Af8AAfyAFEgSAQZGRm1wZWcJU2VydmljZTAxd3xDyv//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////R0AAEgAAsA0AAcEAAAAB8AAqsQSy//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9HUAASAAKwFwABwQAA4QHwAA/hAPAAG+EB8ABABDMr/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0dBATMHEAAAz2x+AAAAAeAAAICABSEACynhAAAAAQnwAAAAAUGawDbwDwwAAAFBAPCawDbwBLMAAAFBACHJrANvAPDAAAABQQAwyawDbwDwwAAAAUEAP8msA28A8MAAAAFBABOyawDbwBLMAAABQQAYYmsA28A8MAAAAUEAHCJrANvAPDAAAAFBAB/iawDbwDwwAAABQQAI6JrANvAEswAAAUEAChSawDbwDwwAAAFBAAsEmsA28A8MAAABRwEBNIYA/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////0EAC/SawDbwDwwAAAFBAAzkmsA28ASzAAABQQAOEJrANvAPDAAAAUEADwCawDbwDwxHQQE1BxAAAN18fgAAAAHgAACAgAUhAAtiIQAAAAEJ8AAAAAFBmuA28A8MAAABQQDwmuA28ASzAAABQQAhya4DbwDwwAAAAUEAMMmuA28A8MAAAAFBAD/JrgNvAPDAAAABQQATsmuA28ASzAAAAUEAGGJrgNvAPDAAAAFBABwia4DbwDwwAAABQQAf4muA28A8MAAAAUEACOia4DbwBLMAAAFBAAoUmuA28A8MAAABQQALBJrgNvAPDAAAAUcBATaGAP////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////9BAAv0muA28A8MAAABQQAM5JrgNvAEswAAAUEADhCa4DbwDwwAAAFBAA8AmuA28A8MR0EAMgFAAAABwACxgIAFIQAJ12H/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIwc//FMgAG//CEQBGCMHP/xTIABv/whEARgjBz/8UyAAb/8IRAEYIxHAQAztgD/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////HA==';
         // Neutral CMAF fMP4 Initialization segment (ftyp + moov boxes, 1252 bytes: Track 1 = AAC mp4a.40.2 48000Hz, Track 2 = H.264 1920x1080 avc1.64002A 90000Hz)
         const neutralMp4InitBase64 = 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAABMhtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABv3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEGbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADKc3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAPoAAAD6AAWAgIAFEZBW5QAGgICAAQIAAAAUYnRydAAAAAAAAPoAAAD6AAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAB7HRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAYhtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAEzbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA83N0YmwAAACnc3RzZAAAAAAAAAABAAAAl2F2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAAxYXZjQwFkACr/4QAZZ01AKNoB4AiflwEQAAADABAAAAMBQPGDKgEABWjvDyyAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==';
         // Neutral CMAF fMP4 Media Fragment (moof + mdat boxes, 1304 bytes: Track 1 = 25 AAC samples 0.533s, Track 2 = 5 H.264 1920x1080 frames 0.500s)
@@ -1020,19 +1084,45 @@
         const neutralMp4InitBytes = base64ToUint8(neutralMp4InitBase64);
         const neutralMp4MediaBytes = base64ToUint8(neutralMp4MediaBase64);
 
-        // Codec-matched 2.000s neutral CMAF profiles (ffmpeg-encoded & Chromium MSE verified)
-        // Prevents Error #4000 (MEDIA_ERR_SRC_NOT_SUPPORTED) on HEVC 1440p60, AV1, audio-only, and video-only SourceBuffers
-        // and prevents 0.5s buffer starvation stalls & ABR quality downgrades during preroll/midroll breaks.
+        // Codec-matched 1.920000s zero-drift neutral CMAF profiles (ffmpeg-encoded & Edge MSE verified; 0.000ms A/V drift, 64-bit tfdt v1, zero mfra)
+        // Audio: 90 x 1024 = 92160/48000 = 1.920000s; Video: 12 x 14400 = 172800/90000 = 1.920000s
         const NEUTRAL_CMAF_BASE64 = {
-            avc_aac: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAAEyG1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAG/dHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAABW21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAQZtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMpzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AAAAAAADZlc2RzAAAAAAOAgIAlAAEABICAgBdAFQAAAAAA+gAAAPoABYCAgAURkFblAAaAgIABAgAAABRidHJ0AAAAAAAA+gAAAPoAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAHsdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAeAAAAEOAAAAAABiG1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAABX5AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAATNtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADzc3RibAAAAKdzdHNkAAAAAAAAAAEAAACXYXZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAeABDgASAAAAEgAAAAAAAAAARVMYXZjNjEuMjIuMTAwIGxpYngyNjQAAAAAAAAAAAAAABj//wAAADFhdmNDAULAKv/hABlnQsAq2gHgCJ+XARAAAAMAEAAAAwFA8YMqAQAFaM4BlyAAAAAQcGFzcAAAAAEAAAABAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAABIbXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAIHRyZXgAAAAAAAAAAgAAAAEAAAAAAAAAAAAAAAAAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYxLjkuMTAw', mediaB64: 'AAAD/G1vb2YAAAAQbWZoZAAAAAAAAAABAAADRHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAABcCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAMMdHJ1bgEAAwEAAABfAAAEBAAABAAAAAAXAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAADAAAAAAYAAACgdHJhZgAAABx0ZmhkAAIAOAAAAAIAACMoAAAaXAEBAAAAAAAUdGZkdAEAAAAAAAAAAAAAAAAAAGh0cnVuAQACBQAAABQAAAZPAgAAAAAAGlwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAdk21kYXTeAgBMYXZjNjEuMjIuMTAwAEIgCMEYOCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHAAAAkYGBf//QtxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjQgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI0IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MSBkZWJsb2NrPTA6MDowIGFuYWx5c2U9MDowIG1lPWRpYSBzdWJtZT0wIHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0wIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PTAgdGhyZWFkcz0yNCBsb29rYWhlYWRfdGhyZWFkcz00IHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD0yMCBrZXlpbnRfbWluPTExIHNjZW5lY3V0PTAgaW50cmFfcmVmcmVzaD0wIHJjPWNyZiBtYnRyZWU9MCBjcmY9NTEuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0wAIAAABgOZYiEOiYoABWTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666668AAAAAIQZogNoAD/DAAAAAIQZpANoAD/DAAAAAIQZpgNoAD/DAAAAAIQZqAOoAD/DAAAAAIQZqgOoAD/DAAAAAIQZrAOoAD/DAAAAAIQZrgOoAD/DAAAAAIQZsAOoAD/DAAAAAIQZsgOoAD/DAAAAAIQZtAOoAD/DAAAAAIQZtgOoAD/DAAAAAIQZuAOoAD/DAAAAAIQZugOoAD/DAAAAAIQZvAOoAD/DAAAAAIQZvgOoAD/DAAAAAIQZoAOoAD/DAAAAAIQZogOoAD/DAAAAAIQZpAOoAD/DAAAAAIQZpgOoAD/DAAAABubWZyYQAAACt0ZnJhAQAAAAAAAAEAAAAAAAAAAQAAAAAAAAAAAAAAAAAABOABAQEAAAArdGZyYQEAAAAAAAACAAAAAAAAAAEAAAAAAAAAAAAAAAAAAATgAQEBAAAAEG1mcm8AAAAAAAAAbg==' },
-            hevc_aac: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAAN/21vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAG/dHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAABW21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAQZtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMpzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AAAAAAADZlc2RzAAAAAAOAgIAlAAEABICAgBdAFQAAAAAA+gAAAPoABYCAgAURkFblAAaAgIABAgAAABRidHJ0AAAAAAAA+gAAAPoAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAsjdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAoAAAAFoAAAAAAKv21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAABX5AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAACmptaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAoqc3RibAAACd5zdHNkAAAAAAAAAAEAAAnOaGV2MQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAoABaAASAAAAEgAAAAAAAAAARVMYXZjNjEuMjIuMTAwIGxpYngyNjUAAAAAAAAAAAAAABj//wAACV5odmNDAQFgAAAAkAAAAAAAlvAA/P34+AAADwQgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAlroCQCEAAQArQgEBAWAAAAMAkAAAAwAAAwCWoAFAIAWhZbpKTC8BaAgAAAMACAAAAwBQQCIAAQAGRAHAcYMSJwABCOJOAQX//////////90sot4JtRdH27tVpP5/wvxOeDI2NSAoYnVpbGQgMjEzKSAtIDQuMCsxOS0yNmQyYmFiMDpbV2luZG93c11bR0NDIDE0LjIuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTExMTEwMzkgZnJhbWUtdGhyZWFkcz00IG51bWEtcG9vbHM9MTYgd3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPS0xIGJpdGRlcHRoPTggaW5wdXQtY3NwPTEgZnBzPTEwLzEgaW5wdXQtcmVzPTI1NjB4MTQ0MCBpbnRlcmxhY2U9MCB0b3RhbC1mcmFtZXM9MCBsZXZlbC1pZGM9MCBoaWdoLXRpZXI9MSB1aGQtYmQ9MCByZWY9MSBuby1hbGxvdy1ub24tY29uZm9ybWFuY2Ugbm8tcmVwZWF0LWhlYWRlcnMgYW5uZXhiIG5vLWF1ZCBuby1lb2Igbm8tZW9zIG5vLWhyZCBpbmZvIGhhc2g9MCB0ZW1wb3JhbC1sYXllcnM9MCBvcGVuLWdvcCBtaW4ta2V5aW50PTIwIGtleWludD0yMCBnb3AtbG9va2FoZWFkPTAgYmZyYW1lcz0wIGItYWRhcHQ9MCBuby1iLXB5cmFtaWQgYmZyYW1lLWJpYXM9MCByYy1sb29rYWhlYWQ9NSBsb29rYWhlYWQtc2xpY2VzPTggc2NlbmVjdXQ9MCBuby1oaXN0LXNjZW5lY3V0IHJhZGw9MCBuby1zcGxpY2Ugbm8taW50cmEtcmVmcmVzaCBjdHU9MzIgbWluLWN1LXNpemU9MTYgbm8tcmVjdCBuby1hbXAgbWF4LXR1LXNpemU9MzIgdHUtaW50ZXItZGVwdGg9MSB0dS1pbnRyYS1kZXB0aD0xIGxpbWl0LXR1PTAgcmRvcS1sZXZlbD0wIGR5bmFtaWMtcmQ9MC4wMCBuby1zc2ltLXJkIG5vLXNpZ25oaWRlIG5vLXRza2lwIG5yLWludHJhPTAgbnItaW50ZXI9MCBuby1jb25zdHJhaW5lZC1pbnRyYSBzdHJvbmctaW50cmEtc21vb3RoaW5nIG1heC1tZXJnZT0yIGxpbWl0LXJlZnM9MCBuby1saW1pdC1tb2RlcyBtZT0wIHN1Ym1lPTAgbWVyYW5nZT01NyB0ZW1wb3JhbC1tdnAgbm8tZnJhbWUtZHVwIG5vLWhtZSBuby13ZWlnaHRwIG5vLXdlaWdodGIgbm8tYW5hbHl6ZS1zcmMtcGljcyBkZWJsb2NrPTA6MCBuby1zYW8gbm8tc2FvLW5vbi1kZWJsb2NrIHJkPTIgc2VsZWN0aXZlLXNhbz0wIGVhcmx5LXNraXAgcnNraXAgZmFzdC1pbnRyYSBuby10c2tpcC1mYXN0IG5vLWN1LWxvc3NsZXNzIG5vLWItaW50cmEgbm8tc3BsaXRyZC1za2lwIHJkcGVuYWx0eT0wIHBzeS1yZD0yLjAwIHBzeS1yZG9xPTAuMDAgbm8tcmQtcmVmaW5lIG5vLWxvc3NsZXNzIGNicXBvZmZzPTAgY3JxcG9mZnM9MCByYz1jcXAgcXA9NTEgaXByYXRpbz0xLjQwIGFxLW1vZGU9MCBhcS1zdHJlbmd0aD0wLjAwIG5vLWN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==', mediaB64: 'AAAD/G1vb2YAAAAQbWZoZAAAAAAAAAABAAADRHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAABcCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAMMdHJ1bgEAAwEAAABfAAAEBAAABAAAAAAXAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAADAAAAAAYAAACgdHJhZgAAABx0ZmhkAAIAOAAAAAIAACMoAAADiAEBAAAAAAAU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' },
-            hvc1_aac: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAAN/21vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAG/dHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAABW21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAQZtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMpzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AAAAAAADZlc2RzAAAAAAOAgIAlAAEABICAgBdAFQAAAAAA+gAAAPoABYCAgAURkFblAAaAgIABAgAAABRidHJ0AAAAAAAA+gAAAPoAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAsjdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAoAAAAFoAAAAAAKv21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAABX5AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAACmptaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAoqc3RibAAACd5zdHNkAAAAAAAAAAEAAAnOaHZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAoABaAASAAAAEgAAAAAAAAAARVMYXZjNjEuMjIuMTAwIGxpYngyNjUAAAAAAAAAAAAAABj//wAACV5odmNDAQFgAAAAkAAAAAAAlvAA/P34+AAADwSgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAlroCQKEAAQArQgEBAWAAAAMAkAAAAwAAAwCWoAFAIAWhZbpKTC8BaAgAAAMACAAAAwBQQKIAAQAGRAHAcYMSJwABCOJOAQX//////////90sot4JtRdH27tVpP5/wvxOeDI2NSAoYnVpbGQgMjEzKSAtIDQuMCsxOS0yNmQyYmFiMDpbV2luZG93c11bR0NDIDE0LjIuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTExMTEwMzkgZnJhbWUtdGhyZWFkcz00IG51bWEtcG9vbHM9MTYgd3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPS0xIGJpdGRlcHRoPTggaW5wdXQtY3NwPTEgZnBzPTEwLzEgaW5wdXQtcmVzPTI1NjB4MTQ0MCBpbnRlcmxhY2U9MCB0b3RhbC1mcmFtZXM9MCBsZXZlbC1pZGM9MCBoaWdoLXRpZXI9MSB1aGQtYmQ9MCByZWY9MSBuby1hbGxvdy1ub24tY29uZm9ybWFuY2Ugbm8tcmVwZWF0LWhlYWRlcnMgYW5uZXhiIG5vLWF1ZCBuby1lb2Igbm8tZW9zIG5vLWhyZCBpbmZvIGhhc2g9MCB0ZW1wb3JhbC1sYXllcnM9MCBvcGVuLWdvcCBtaW4ta2V5aW50PTIwIGtleWludD0yMCBnb3AtbG9va2FoZWFkPTAgYmZyYW1lcz0wIGItYWRhcHQ9MCBuby1iLXB5cmFtaWQgYmZyYW1lLWJpYXM9MCByYy1sb29rYWhlYWQ9NSBsb29rYWhlYWQtc2xpY2VzPTggc2NlbmVjdXQ9MCBuby1oaXN0LXNjZW5lY3V0IHJhZGw9MCBuby1zcGxpY2Ugbm8taW50cmEtcmVmcmVzaCBjdHU9MzIgbWluLWN1LXNpemU9MTYgbm8tcmVjdCBuby1hbXAgbWF4LXR1LXNpemU9MzIgdHUtaW50ZXItZGVwdGg9MSB0dS1pbnRyYS1kZXB0aD0xIGxpbWl0LXR1PTAgcmRvcS1sZXZlbD0wIGR5bmFtaWMtcmQ9MC4wMCBuby1zc2ltLXJkIG5vLXNpZ25oaWRlIG5vLXRza2lwIG5yLWludHJhPTAgbnItaW50ZXI9MCBuby1jb25zdHJhaW5lZC1pbnRyYSBzdHJvbmctaW50cmEtc21vb3RoaW5nIG1heC1tZXJnZT0yIGxpbWl0LXJlZnM9MCBuby1saW1pdC1tb2RlcyBtZT0wIHN1Ym1lPTAgbWVyYW5nZT01NyB0ZW1wb3JhbC1tdnAgbm8tZnJhbWUtZHVwIG5vLWhtZSBuby13ZWlnaHRwIG5vLXdlaWdodGIgbm8tYW5hbHl6ZS1zcmMtcGljcyBkZWJsb2NrPTA6MCBuby1zYW8gbm8tc2FvLW5vbi1kZWJsb2NrIHJkPTIgc2VsZWN0aXZlLXNhbz0wIGVhcmx5LXNraXAgcnNraXAgZmFzdC1pbnRyYSBuby10c2tpcC1mYXN0IG5vLWN1LWxvc3NsZXNzIG5vLWItaW50cmEgbm8tc3BsaXRyZC1za2lwIHJkcGVuYWx0eT0wIHBzeS1yZD0yLjAwIHBzeS1yZG9xPTAuMDAgbm8tcmQtcmVmaW5lIG5vLWxvc3NsZXNzIGNicXBvZmZzPTAgY3JxcG9mZnM9MCByYz1jcXAgcXA9NTEgaXByYXRpbz0xLjQwIGFxLW1vZGU9MCBhcS1zdHJlbmd0aD0wLjAwIG5vLWN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==', mediaB64: 'AAAD/G1vb2YAAAAQbWZoZAAAAAAAAAABAAADRHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAABcCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAMMdHJ1bgEAAwEAAABfAAAEBAAABAAAAAAXAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAADAAAAAAYAAACgdHJhZgAAABx0ZmhkAAIAOAAAAAIAACMoAAADiAEBAAAAAAAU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' },
-            av1_aac: { initB64: 'AAAAHGZ0eXBpc282AAACAGlzbzZhdjAxbXA0MQAABLptb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABv3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVttZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEGbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADKc3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAPoAAAD6AAWAgIAFEZBW5QAGgICAAQIAAAAUYnRydAAAAAAAAPoAAAD6AAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAB3nRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAXptZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAElbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA5XN0YmwAAACZc3RzZAAAAAAAAAABAAAAiWF2MDEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEXTGF2YzYxLjIyLjEwMCBsaWJzdnRhdjEAAAAAAAAAAAAY//8AAAAZYXYxQ4EIDAAKCwAAAEKrv8NwC+ABAAAACmZpZWwBAAAAABBwYXNwAAAAAQAAAAEAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAEhtdmV4AAAAIHRyZXgAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAgdHJleAAAAAAAAAACAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=', mediaB64: 'AAAD/G1vb2YAAAAQbWZoZAAAAAAAAAABAAADRHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAABcCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAMMdHJ1bgEAAwEAAABfAAAEBAAABAAAAAAXAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAADAAAAAAYAAACgdHJhZgAAABx0ZmhkAAIAOAAAAAIAACMoAAAAPgEBAAAAAAAUdGZkdAEAAAAAAAAAAAAAAAAAAGh0cnVuAQACBQAAABQAAAZPAgAAAAAAAD4AAAB9AAAAAwAAABUAAAADAAAAKgAAAAMAAAAVAAAAAwAAAEIAAAADAAAAFQAAAAMAAAAqAAAAAwAAABgAAAADAAAALAAAAAMAAAAUAAAEVm1kYXTeAgBMYXZjNjEuMjIuMTAwAEIgCMEYOCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHAoLAAAAQqu/w3Er5AEyLxAAnACP/4YQwACAl9AOFHo0SQJ8mS4hCYM/BoRxYSfO+m5NOSun5Ohi6MBL1FoGMhooEAAkkkkZPAEAABgADADe7YueaaOnTIegcDIdKAgBBJIAETwBAAAIAAwAAL5jXWGqTz3hfJl1NjoyFigEhASSbZE+QAAAQABgAAQcG5bDhaAyEygCiASStpE/QAAAQABgAAe1fQMyEzADAAkltiJ/gAAAgADAAAni82AaAegyEzAGABttbSJ/gAAAgADAAAni82AaAdgyEygGCAttbZE/QAAAQABgAAe1fQMyEzALABbbtiJ/gAAAgADAAAni82AaAegyEzAOABts2yJ/gAAAgADAAAni82AaAbgyFigMBAbbABE+QAAAQABgAAQcG5bDhaAyEygKiAbbtpE/QAAAQABgAAe1fQMyEzATAA23tiJ/gAAAgADAAAni82AaAegyEzAWABttbSJ/gAAAgADAAAni82AaAdgyEygOCAttABE/QAAAQABgAAe1fQMyEzAbABbbtiJ/gAAAgADAAAni82AaAegyFjAeABtsACJ/gAAAgADAAP+3/lPlLIAaAYgyEygSAEAAABE/AQAAGAAIANTV0sAyFTAiAgAASSJ/gAAAgADAAP82wKKBkBoBmDISMCYEBJJJIn+AAACAAAAA0GZOAAAAbm1mcmEAAAArdGZyYQEAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAAAAATWAQEBAAAAK3RmcmEBAAAAAAAAAgAAAAAAAAABAAAAAAAAAAAAAAAAAAAE1gEBAQAAABBtZnJvAAAAAAAAAG4=' },
-            aac_only: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAACvG1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAG/dHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAABW21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAQZtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMpzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AAAAAAADZlc2RzAAAAAAOAgIAlAAEABICAgBdAFQAAAAAA+gAAAPoABYCAgAURkFblAAaAgIABAgAAABRidHJ0AAAAAAAA+gAAAPoAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAobXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==', mediaB64: 'AAADXG1vb2YAAAAQbWZoZAAAAAAAAAABAAADRHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAABcCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAMMdHJ1bgEAAwEAAABfAAADZAAABAAAAAAXAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAAEAAAAAAYAAAQAAAAABgAABAAAAAAGAAADAAAAAAYAAAJTbWRhdN4CAExhdmM2MS4yMi4xMDAAQiAIwRg4IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcAAAAQ21mcmEAAAArdGZyYQEAAAAAAAABAAAAAAAAAAEAAAAAAAAAAAAAAAAAAALUAQEBAAAAEG1mcm8AAAAAAAAAQw==' },
-            avc_only: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAAC6W1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAHsdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAeAAAAEOAAAAAABiG1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAABX5AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAATNtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADzc3RibAAAAKdzdHNkAAAAAAAAAAEAAACXYXZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAeABDgASAAAAEgAAAAAAAAAARVMYXZjNjEuMjIuMTAwIGxpYngyNjQAAAAAAAAAAAAAABj//wAAADFhdmNDAULAKv/hABlnQsAq2gHgCJ+XARAAAAMAEAAAAwFA8YMqAQAFaM4BlyAAAAAQcGFzcAAAAAEAAAABAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAobXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==', mediaB64: 'AAAAuG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAoHRyYWYAAAAcdGZoZAACADgAAAABAAAjKAAAGlwBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABodHJ1bgEAAgUAAAAUAAAAwAIAAAAAABpcAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAG0htZGF0AAACRgYF//9C3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjQgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0xIGRlYmxvY2s9MDowOjAgYW5hbHlzZT0wOjAgbWU9ZGlhIHN1Ym1lPTAgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MCBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTAgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9MCB0aHJlYWRzPTI0IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTIwIGtleWludF9taW49MTEgc2NlbmVjdXQ9MCBpbnRyYV9yZWZyZXNoPTAgcmM9Y3JmIG1idHJlZT0wIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTAAgAAAGA5liIQ6JigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrwAAAAAhBmiA2gAP8MAAAAAhBmkA2gAP8MAAAAAhBmmA2gAP8MAAAAAhBmoA6gAP8MAAAAAhBmqA6gAP8MAAAAAhBmsA6gAP8MAAAAAhBmuA6gAP8MAAAAAhBmwA6gAP8MAAAAAhBmyA6gAP8MAAAAAhBm0A6gAP8MAAAAAhBm2A6gAP8MAAAAAhBm4A6gAP8MAAAAAhBm6A6gAP8MAAAAAhBm8A6gAP8MAAAAAhBm+A6gAP8MAAAAAhBmgA6gAP8MAAAAAhBmiA6gAP8MAAAAAhBmkA6gAP8MAAAAAhBmmA6gAP8MAAAAENtZnJhAAAAK3RmcmEBAAAAAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAADAQEBAQAAABBtZnJvAAAAAAAAAEM=' },
-            hevc_only: { initB64: 'AAAAGGZ0eXBpc282AAACAGlzbzZtcDQxAAAMIG1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAsjdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAoAAAAFoAAAAAAKv21kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAABX5AAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAACmptaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAoqc3RibAAACd5zdHNkAAAAAAAAAAEAAAnOaGV2MQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAoABaAASAAAAEgAAAAAAAAAARVMYXZjNjEuMjIuMTAwIGxpYngyNjUAAAAAAAAAAAAAABj//wAACV5odmNDAQFgAAAAkAAAAAAAlvAA/P34+AAADwQgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAlroCQCEAAQArQgEBAWAAAAMAkAAAAwAAAwCWoAFAIAWhZbpKTC8BaAgAAAMACAAAAwBQQCIAAQAGRAHAcYMSJwABCOJOAQX//////////90sot4JtRdH27tVpP5/wvxOeDI2NSAoYnVpbGQgMjEzKSAtIDQuMCsxOS0yNmQyYmFiMDpbV2luZG93c11bR0NDIDE0LjIuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTExMTEwMzkgZnJhbWUtdGhyZWFkcz00IG51bWEtcG9vbHM9MTYgd3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPS0xIGJpdGRlcHRoPTggaW5wdXQtY3NwPTEgZnBzPTEwLzEgaW5wdXQtcmVzPTI1NjB4MTQ0MCBpbnRlcmxhY2U9MCB0b3RhbC1mcmFtZXM9MCBsZXZlbC1pZGM9MCBoaWdoLXRpZXI9MSB1aGQtYmQ9MCByZWY9MSBuby1hbGxvdy1ub24tY29uZm9ybWFuY2Ugbm8tcmVwZWF0LWhlYWRlcnMgYW5uZXhiIG5vLWF1ZCBuby1lb2Igbm8tZW9zIG5vLWhyZCBpbmZvIGhhc2g9MCB0ZW1wb3JhbC1sYXllcnM9MCBvcGVuLWdvcCBtaW4ta2V5aW50PTIwIGtleWludD0yMCBnb3AtbG9va2FoZWFkPTAgYmZyYW1lcz0wIGItYWRhcHQ9MCBuby1iLXB5cmFtaWQgYmZyYW1lLWJpYXM9MCByYy1sb29rYWhlYWQ9NSBsb29rYWhlYWQtc2xpY2VzPTggc2NlbmVjdXQ9MCBuby1oaXN0LXNjZW5lY3V0IHJhZGw9MCBuby1zcGxpY2Ugbm8taW50cmEtcmVmcmVzaCBjdHU9MzIgbWluLWN1LXNpemU9MTYgbm8tcmVjdCBuby1hbXAgbWF4LXR1LXNpemU9MzIgdHUtaW50ZXItZGVwdGg9MSB0dS1pbnRyYS1kZXB0aD0xIGxpbWl0LXR1PTAgcmRvcS1sZXZlbD0wIGR5bmFtaWMtcmQ9MC4wMCBuby1zc2ltLXJkIG5vLXNpZ25oaWRlIG5vLXRza2lwIG5yLWludHJhPTAgbnItaW50ZXI9MCBuby1jb25zdHJhaW5lZC1pbnRyYSBzdHJvbmctaW50cmEtc21vb3RoaW5nIG1heC1tZXJnZT0yIGxpbWl0LXJlZnM9MCBuby1saW1pdC1tb2RlcyBtZT0wIHN1Ym1lPTAgbWVyYW5nZT01NyB0ZW1wb3JhbC1tdnAgbm8tZnJhbWUtZHVwIG5vLWhtZSBuby13ZWlnaHRwIG5vLXdlaWdodGIgbm8tYW5hbHl6ZS1zcmMtcGljcyBkZWJsb2NrPTA6MCBuby1zYW8gbm8tc2FvLW5vbi1kZWJsb2NrIHJkPTIgc2VsZWN0aXZlLXNhbz0wIGVhcmx5LXNraXAgcnNraXAgZmFzdC1pbnRyYSBuby10c2tpcC1mYXN0IG5vLWN1LWxvc3NsZXNzIG5vLWItaW50cmEgbm8tc3BsaXRyZC1za2lwIHJkcGVuYWx0eT0wIHBzeS1yZD0yLjAwIHBzeS1yZG9xPTAuMDAgbm8tcmQtcmVmaW5lIG5vLWxvc3NsZXNzIGNicXBvZmZzPTAgY3JxcG9mZnM9MCByYz1jcXAgcXA9NTEgaXByYXRpbz0xLjQwIGFxLW1vZGU9MCBhcS1zdHJlbmd0aD0wLjAwIG5vLWN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=', mediaB64: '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' },
-            hvc1_only: { initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAADB9tb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAALInRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAKAAAABaAAAAAACr5tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAppbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAKKXN0YmwAAAndc3RzZAAAAAAAAAABAAAJzWh2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAKAAWgAEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY1AAAAAAAAAAAAAAAY//8AAAldaHZjQwEBYAAAAJAAAAAAAJbwAPz9+PgAAA8EoAABABhAAQwB//8BYAAAAwCQAAADAAADAJa6AkChAAEAK0IBAQFgAAADAJAAAAMAAAMAlqABQCAFoWW6SkwvAWgIAAADAAgAAAMAUECiAAEABkQBwHGDEicAAQjhTgEF///////////cLKLeCbUXR9u7VaT+f8L8TngyNjUgKGJ1aWxkIDIxMykgLSA0LjArMTktMjZkMmJhYjA6W1dpbmRvd3NdW0dDQyAxNC4yLjBdWzY0IGJpdF0gOGJpdCsxMGJpdCsxMmJpdCAtIEguMjY1L0hFVkMgY29kZWMgLSBDb3B5cmlnaHQgMjAxMy0yMDE4IChjKSBNdWx0aWNvcmV3YXJlLCBJbmMgLSBodHRwOi8veDI2NS5vcmcgLSBvcHRpb25zOiBjcHVpZD0xMTExMDM5IGZyYW1lLXRocmVhZHM9NCBudW1hLXBvb2xzPTE2IHdwcCBuby1wbW9kZSBuby1wbWUgbm8tcHNuciBuby1zc2ltIGxvZy1sZXZlbD0wIGJpdGRlcHRoPTggaW5wdXQtY3NwPTEgZnBzPTEwLzEgaW5wdXQtcmVzPTI1NjB4MTQ0MCBpbnRlcmxhY2U9MCB0b3RhbC1mcmFtZXM9MCBsZXZlbC1pZGM9MCBoaWdoLXRpZXI9MSB1aGQtYmQ9MCByZWY9MSBuby1hbGxvdy1ub24tY29uZm9ybWFuY2Ugbm8tcmVwZWF0LWhlYWRlcnMgYW5uZXhiIG5vLWF1ZCBuby1lb2Igbm8tZW9zIG5vLWhyZCBpbmZvIGhhc2g9MCB0ZW1wb3JhbC1sYXllcnM9MCBvcGVuLWdvcCBtaW4ta2V5aW50PTIwIGtleWludD0yMCBnb3AtbG9va2FoZWFkPTAgYmZyYW1lcz0wIGItYWRhcHQ9MCBuby1iLXB5cmFtaWQgYmZyYW1lLWJpYXM9MCByYy1sb29rYWhlYWQ9NSBsb29rYWhlYWQtc2xpY2VzPTggc2NlbmVjdXQ9MCBuby1oaXN0LXNjZW5lY3V0IHJhZGw9MCBuby1zcGxpY2Ugbm8taW50cmEtcmVmcmVzaCBjdHU9MzIgbWluLWN1LXNpemU9MTYgbm8tcmVjdCBuby1hbXAgbWF4LXR1LXNpemU9MzIgdHUtaW50ZXItZGVwdGg9MSB0dS1pbnRyYS1kZXB0aD0xIGxpbWl0LXR1PTAgcmRvcS1sZXZlbD0wIGR5bmFtaWMtcmQ9MC4wMCBuby1zc2ltLXJkIG5vLXNpZ25oaWRlIG5vLXRza2lwIG5yLWludHJhPTAgbnItaW50ZXI9MCBuby1jb25zdHJhaW5lZC1pbnRyYSBzdHJvbmctaW50cmEtc21vb3RoaW5nIG1heC1tZXJnZT0yIGxpbWl0LXJlZnM9MCBuby1saW1pdC1tb2RlcyBtZT0wIHN1Ym1lPTAgbWVyYW5nZT01NyB0ZW1wb3JhbC1tdnAgbm8tZnJhbWUtZHVwIG5vLWhtZSBuby13ZWlnaHRwIG5vLXdlaWdodGIgbm8tYW5hbHl6ZS1zcmMtcGljcyBkZWJsb2NrPTA6MCBuby1zYW8gbm8tc2FvLW5vbi1kZWJsb2NrIHJkPTIgc2VsZWN0aXZlLXNhbz0wIGVhcmx5LXNraXAgcnNraXAgZmFzdC1pbnRyYSBuby10c2tpcC1mYXN0IG5vLWN1LWxvc3NsZXNzIG5vLWItaW50cmEgbm8tc3BsaXRyZC1za2lwIHJkcGVuYWx0eT0wIHBzeS1yZD0yLjAwIHBzeS1yZG9xPTAuMDAgbm8tcmQtcmVmaW5lIG5vLWxvc3NsZXNzIGNicXBvZmZzPTAgY3JxcG9mZnM9MCByYz1jcXAgcXA9NTEgaXByYXRpbz0xLjQwIGFxLW1vZGU9MCBhcS1zdHJlbmd0aD0wLjAwIG5vLWN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAEHBhc3AAAAABAAAAAQAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=', mediaB64: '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' },
-            av1_only: { initB64: 'AAAAIGZ0eXBpc281AAACAGlzbzVpc282YXYwMW1wNDEAAALbbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAAAAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAd50cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAF6bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAFfkAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABJW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOVzdGJsAAAAmXN0c2QAAAAAAAAAAQAAAIlhdjAxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABF0xhdmM2MS4yMi4xMDAgbGlic3Z0YXYxAAAAAAAAAAAAGP//AAAAGWF2MUOBCAwACgsAAABCq7/DcAvgAQAAAApmaWVsAQAAAAAQcGFzcAAAAAEAAAABAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAobXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==', mediaB64: 'AAAAuG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAoHRyYWYAAAAcdGZoZAACADgAAAABAAAjKAAAAD4BAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABodHJ1bgAAAgUAAAAUAAAAwAIAAAAAAAA+AAAAfQAAAAMAAAAVAAAAAwAAACoAAAADAAAAFQAAAAMAAABCAAAAAwAAABUAAAADAAAAKgAAAAMAAAAYAAAAAwAAACwAAAADAAAAFAAAAgttZGF0CgsAAABCq7/DcSvkATIvEACcAI//hhDAAICX0A4UejRJAnyZLiEJgz8GhHFhJ876bk05K6fk6GLowEvUWgYyGigQACSSSRk8AQAAGAAMAN7ti55po6dMh6BwMh0oCAEEkgARPAEAAAgADAAAvmNdYapPPeF8mXU2OjIWKASEBJJtkT5AAABAAGAABBwblsOFoDITKAKIBJK2kT9AAABAAGAAB7V9AzITMAMACSW2In+AAACAAMAACeLzYBoB6DITMAYAG21tIn+AAACAAMAACeLzYBoB2DITKAYIC21tkT9AAABAAGAAB7V9AzITMAsAFtu2In+AAACAAMAACeLzYBoB6DITMA4AG2zbIn+AAACAAMAACeLzYBoBuDIWKAwEBtsAET5AAABAAGAABBwblsOFoDITKAqIBtu2kT9AAABAAGAAB7V9AzITMBMADbe2In+AAACAAMAACeLzYBoB6DITMBYAG21tIn+AAACAAMAACeLzYBoB2DITKA4IC20AET9AAABAAGAAB7V9AzITMBsAFtu2In+AAACAAMAACeLzYBoB6DIWMB4AG2wAIn+AAACAAMAA/7f+U+UsgBoBiDITKBIAQAAAET8BAAAYAAgA1NXSwDIVMCICAABJIn+AAACAAMAA/zbAooGQGgGYMhIwJgQEkkkif4AAAIAAAADQZk4AAABDbWZyYQAAACt0ZnJhAQAAAAAAAAEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAvsBAQEAAAAQbWZybwAAAAAAAABD' }
+            avc_aac: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAABOxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABvHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVhtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEDbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADHc3RibAAAAHtzdHNkAAAAAAAAAAEAAABrbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAjKAAAIygWAgIACEZAGgICAAQIAAAAUYnRydAAAAAAAAAjKAAAIygAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAACE3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAa9tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAFabWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABGnN0YmwAAADOc3RzZAAAAAAAAAABAAAAvmF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAAxYXZjQwFCwCn/4QAZZ0LAKdoB4AiflwEQAAADAEAAAAMDIPGDKgEABWjOAZcgAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAG/2AABv9gAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==',
+                mediaB64: 'AAAA5G1vb2YAAAAQbWZoZAAAAAAAAAABAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAUdHJ1bgAAAAEAAABaAAAA7AAAAIB0cmFmAAAAHHRmaGQAAgA4AAAAAgAAOEAAABpbAQEAAAAAABR0ZmR0AQAAAAAAAAAAAAAAAAAASHRydW4AAAIFAAAADAAAAwgCAAAAAAAaWwAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAdA21kYXQhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwAAAJFBgX//0HcRem95tlIt5Ys2CDZI+7veDI2NCAtIGNvcmUgMTY0IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTAgcmVmPTEgZGVibG9jaz0wOjA6MCBhbmFseXNlPTA6MCBtZT1kaWEgc3VibWU9MCBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0wIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MCA4eDhkY3Q9MCBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0wIHRocmVhZHM9MjQgbG9va2FoZWFkX3RocmVhZHM9NCBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0wIHdlaWdodHA9MCBrZXlpbnQ9MTIga2V5aW50X21pbj03IHNjZW5lY3V0PTAgaW50cmFfcmVmcmVzaD0wIHJjPWNyZiBtYnRyZWU9MCBjcmY9NTEuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0wAIAAABgOZYiEOiYoABWTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666668AAAAAIQZogOoAD/DAAAAAIQZpAPoAD/DAAAAAIQZpgPoAD/DAAAAAIQZqAPoAD/DAAAAAIQZqgPoAD/DAAAAAIQZrAPoAD/DAAAAAIQZrgPoAD/DAAAAAIQZsAPoAD/DAAAAAIQZsgPoAD/DAAAAAIQZtAPoAD/DAAAAAIQZtgPoAD/DA='
+            },
+            hevc_aac: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAADk9tb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABvHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVhtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEDbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADHc3RibAAAAHtzdHNkAAAAAAAAAAEAAABrbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAjKAAAIygWAgIACEZAGgICAAQIAAAAUYnRydAAAAAAAAAjKAAAIygAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAALdnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAACxJtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAq9bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAKfXN0YmwAAAoxc3RzZAAAAAAAAAABAAAKIWhldjEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY1AAAAAAAAAAAAAAAY//8AAAmKaHZjQwEBYAAAAJAAAAAAAHjwAPz9+PgAAA8EIAABABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkAhAAEAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyEiAAEABkQBwHPBiScAAQkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAEC2AABAtgAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==',
+                mediaB64: 'AAAA5G1vb2YAAAAQbWZoZAAAAAAAAAABAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAUdHJ1bgAAAAEAAABaAAAA7AAAAIB0cmFmAAAAHHRmaGQAAgA4AAAAAgAAOEAAAAuVAQEAAAAAABR0ZmR0AQAAAAAAAAAAAAAAAAAASHRydW4AAAIFAAAADAAAAwgCAAAAAAALlQAAAFsAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAARrG1kYXQhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwAAAAYQAEMAf//AWAAAAMAkAAAAwAAAwB4ugJAAAAAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyEAAAAGRAHAc8GJAAAJDk4BBf///////////wksot4JtRdH27tVpP5/wvxOeDI2NSAoYnVpbGQgMjEzKSAtIDQuMCsxOS0yNmQyYmFiMDpbV2luZG93c11bR0NDIDE0LjIuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTExMTEwMzkgZnJhbWUtdGhyZWFkcz00IG51bWEtcG9vbHM9MTYgd3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPTAgYml0ZGVwdGg9OCBpbnB1dC1jc3A9MSBmcHM9MjUvNCBpbnB1dC1yZXM9MTkyMHgxMDgwIGludGVybGFjZT0wIHRvdGFsLWZyYW1lcz0wIGxldmVsLWlkYz0wIGhpZ2gtdGllcj0xIHVoZC1iZD0wIHJlZj0xIG5vLWFsbG93LW5vbi1jb25mb3JtYW5jZSByZXBlYXQtaGVhZGVycyBhbm5leGIgbm8tYXVkIG5vLWVvYiBuby1lb3Mgbm8taHJkIGluZm8gaGFzaD0wIHRlbXBvcmFsLWxheWVycz0wIG9wZW4tZ29wIG1pbi1rZXlpbnQ9MTIga2V5aW50PTEyIGdvcC1sb29rYWhlYWQ9MCBiZnJhbWVzPTAgYi1hZGFwdD0wIG5vLWItcHlyYW1pZCBiZnJhbWUtYmlhcz0wIHJjLWxvb2thaGVhZD01IGxvb2thaGVhZC1zbGljZXM9NiBzY2VuZWN1dD0wIG5vLWhpc3Qtc2NlbmVjdXQgcmFkbD0wIG5vLXNwbGljZSBuby1pbnRyYS1yZWZyZXNoIGN0dT0zMiBtaW4tY3Utc2l6ZT0xNiBuby1yZWN0IG5vLWFtcCBtYXgtdHUtc2l6ZT0zMiB0dS1pbnRlci1kZXB0aD0xIHR1LWludHJhLWRlcHRoPTEgbGltaXQtdHU9MCByZG9xLWxldmVsPTAgZHluYW1pYy1yZD0wLjAwIG5vLXNzaW0tcmQgbm8tc2lnbmhpZGUgbm8tdHNraXAgbnItaW50cmE9MCBuci1pbnRlcj0wIG5vLWNvbnN0cmFpbmVkLWludHJhIHN0cm9uZy1pbnRyYS1zbW9vdGhpbmcgbWF4LW1lcmdlPTIgbGltaXQtcmVmcz0wIG5vLWxpbWl0LW1vZGVzIG1lPTAgc3VibWU9MCBtZXJhbmdlPTU3IHRlbXBvcmFsLW12cCBuby1mcmFtZS1kdXAgbm8taG1lIG5vLXdlaWdodHAgbm8td2VpZ2h0YiBuby1hbmFseXplLXNyYy1waWNzIGRlYmxvY2s9MDowIG5vLXNhbyBuby1zYW8tbm9uLWRlYmxvY2sgcmQ9MiBzZWxlY3RpdmUtc2FvPTAgZWFybHktc2tpcCByc2tpcCBmYXN0LWludHJhIG5vLXRza2lwLWZhc3Qgbm8tY3UtbG9zc2xlc3Mgbm8tYi1pbnRyYSBuby1zcGxpdHJkLXNraXAgcmRwZW5hbHR5PTAgcHN5LXJkPTIuMDAgcHN5LXJkb3E9MC4wMCBuby1yZC1yZWZpbmUgbm8tbG9zc2xlc3MgY2JxcG9mZnM9MCBjcnFwb2Zmcz0wIHJjPWNyZiBjcmY9NTEuMCBxY29tcD0wLjYwIHFwc3RlcD00IHN0YXRzLXdyaXRlPTAgc3RhdHMtcmVhZD0wIGlwcmF0aW89MS40MCBhcS1tb2RlPTEgYXEtc3RyZW5ndGg9MC4wMCBjdXRyZWUgem9uZS1jb3VudD0wIG5vLXN0cmljdC1jYnIgcWctc2l6ZT0zMiBuby1yYy1ncmFpbiBxcG1heD02OSBxcG1pbj0wIG5vLWNvbnN0LXZidiBzYXI9MSBvdmVyc2Nhbj0wIHZpZGVvZm9ybWF0PTUgcmFuZ2U9MCBjb2xvcnByaW09MiB0cmFuc2Zlcj0yIGNvbG9ybWF0cml4PTIgY2hyb21hbG9jPTAgZGlzcGxheS13aW5kb3c9MCBjbGw9MCwwIG1pbi1sdW1hPTAgbWF4LWx1bWE9MjU1IGxvZzItbWF4LXBvYy1sc2I9OCB2dWktdGltaW5nLWluZm8gdnVpLWhyZC1pbmZvIHNsaWNlcz0xIG5vLW9wdC1xcC1wcHMgbm8tb3B0LXJlZi1saXN0LWxlbmd0aC1wcHMgbm8tbXVsdGktcGFzcy1vcHQtcnBzIHNjZW5lY3V0LWJpYXM9MC4wNSBuby1vcHQtY3UtZGVsdGEtcXAgbm8tYXEtbW90aW9uIG5vLWhkcjEwIG5vLWhkcjEwLW9wdCBuby1kaGRyMTAtb3B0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'
+            },
+            hvc1_aac: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAADk9tb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABvHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVhtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEDbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADHc3RibAAAAHtzdHNkAAAAAAAAAAEAAABrbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAjKAAAIygWAgIACEZAGgICAAQIAAAAUYnRydAAAAAAAAAjKAAAIygAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAALdnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAACxJtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAq9bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAKfXN0YmwAAAoxc3RzZAAAAAAAAAABAAAKIWh2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY1AAAAAAAAAAAAAAAY//8AAAmKaHZjQwEBYAAAAJAAAAAAAHjwAPz9+PgAAA8EoAABABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkChAAEAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyGiAAEABkQBwHPBiScAAQkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAEC2AABAtgAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAACB0cmV4AAAAAAAAAAIAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==',
+                mediaB64: 'AAAA5G1vb2YAAAAQbWZoZAAAAAAAAAABAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAUdHJ1bgAAAAEAAABaAAAA7AAAAIB0cmFmAAAAHHRmaGQAAgA4AAAAAgAAOEAAAAuVAQEAAAAAABR0ZmR0AQAAAAAAAAAAAAAAAAAASHRydW4AAAIFAAAADAAAAwgCAAAAAAALlQAAAFsAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAARrG1kYXQhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwAAAAYQAEMAf//AWAAAAMAkAAAAwAAAwB4ugJAAAAAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyEAAAAGRAHAc8GJAAAJDk4BBf///////////wksot4JtRdH27tVpP5/wvxOeDI2NSAoYnVpbGQgMjEzKSAtIDQuMCsxOS0yNmQyYmFiMDpbV2luZG93c11bR0NDIDE0LjIuMF1bNjQgYml0XSA4Yml0KzEwYml0KzEyYml0IC0gSC4yNjUvSEVWQyBjb2RlYyAtIENvcHlyaWdodCAyMDEzLTIwMTggKGMpIE11bHRpY29yZXdhcmUsIEluYyAtIGh0dHA6Ly94MjY1Lm9yZyAtIG9wdGlvbnM6IGNwdWlkPTExMTEwMzkgZnJhbWUtdGhyZWFkcz00IG51bWEtcG9vbHM9MTYgd3BwIG5vLXBtb2RlIG5vLXBtZSBuby1wc25yIG5vLXNzaW0gbG9nLWxldmVsPTAgYml0ZGVwdGg9OCBpbnB1dC1jc3A9MSBmcHM9MjUvNCBpbnB1dC1yZXM9MTkyMHgxMDgwIGludGVybGFjZT0wIHRvdGFsLWZyYW1lcz0wIGxldmVsLWlkYz0wIGhpZ2gtdGllcj0xIHVoZC1iZD0wIHJlZj0xIG5vLWFsbG93LW5vbi1jb25mb3JtYW5jZSByZXBlYXQtaGVhZGVycyBhbm5leGIgbm8tYXVkIG5vLWVvYiBuby1lb3Mgbm8taHJkIGluZm8gaGFzaD0wIHRlbXBvcmFsLWxheWVycz0wIG9wZW4tZ29wIG1pbi1rZXlpbnQ9MTIga2V5aW50PTEyIGdvcC1sb29rYWhlYWQ9MCBiZnJhbWVzPTAgYi1hZGFwdD0wIG5vLWItcHlyYW1pZCBiZnJhbWUtYmlhcz0wIHJjLWxvb2thaGVhZD01IGxvb2thaGVhZC1zbGljZXM9NiBzY2VuZWN1dD0wIG5vLWhpc3Qtc2NlbmVjdXQgcmFkbD0wIG5vLXNwbGljZSBuby1pbnRyYS1yZWZyZXNoIGN0dT0zMiBtaW4tY3Utc2l6ZT0xNiBuby1yZWN0IG5vLWFtcCBtYXgtdHUtc2l6ZT0zMiB0dS1pbnRlci1kZXB0aD0xIHR1LWludHJhLWRlcHRoPTEgbGltaXQtdHU9MCByZG9xLWxldmVsPTAgZHluYW1pYy1yZD0wLjAwIG5vLXNzaW0tcmQgbm8tc2lnbmhpZGUgbm8tdHNraXAgbnItaW50cmE9MCBuci1pbnRlcj0wIG5vLWNvbnN0cmFpbmVkLWludHJhIHN0cm9uZy1pbnRyYS1zbW9vdGhpbmcgbWF4LW1lcmdlPTIgbGltaXQtcmVmcz0wIG5vLWxpbWl0LW1vZGVzIG1lPTAgc3VibWU9MCBtZXJhbmdlPTU3IHRlbXBvcmFsLW12cCBuby1mcmFtZS1kdXAgbm8taG1lIG5vLXdlaWdodHAgbm8td2VpZ2h0YiBuby1hbmFseXplLXNyYy1waWNzIGRlYmxvY2s9MDowIG5vLXNhbyBuby1zYW8tbm9uLWRlYmxvY2sgcmQ9MiBzZWxlY3RpdmUtc2FvPTAgZWFybHktc2tpcCByc2tpcCBmYXN0LWludHJhIG5vLXRza2lwLWZhc3Qgbm8tY3UtbG9zc2xlc3Mgbm8tYi1pbnRyYSBuby1zcGxpdHJkLXNraXAgcmRwZW5hbHR5PTAgcHN5LXJkPTIuMDAgcHN5LXJkb3E9MC4wMCBuby1yZC1yZWZpbmUgbm8tbG9zc2xlc3MgY2JxcG9mZnM9MCBjcnFwb2Zmcz0wIHJjPWNyZiBjcmY9NTEuMCBxY29tcD0wLjYwIHFwc3RlcD00IHN0YXRzLXdyaXRlPTAgc3RhdHMtcmVhZD0wIGlwcmF0aW89MS40MCBhcS1tb2RlPTEgYXEtc3RyZW5ndGg9MC4wMCBjdXRyZWUgem9uZS1jb3VudD0wIG5vLXN0cmljdC1jYnIgcWctc2l6ZT0zMiBuby1yYy1ncmFpbiBxcG1heD02OSBxcG1pbj0wIG5vLWNvbnN0LXZidiBzYXI9MSBvdmVyc2Nhbj0wIHZpZGVvZm9ybWF0PTUgcmFuZ2U9MCBjb2xvcnByaW09MiB0cmFuc2Zlcj0yIGNvbG9ybWF0cml4PTIgY2hyb21hbG9jPTAgZGlzcGxheS13aW5kb3c9MCBjbGw9MCwwIG1pbi1sdW1hPTAgbWF4LWx1bWE9MjU1IGxvZzItbWF4LXBvYy1sc2I9OCB2dWktdGltaW5nLWluZm8gdnVpLWhyZC1pbmZvIHNsaWNlcz0xIG5vLW9wdC1xcC1wcHMgbm8tb3B0LXJlZi1saXN0LWxlbmd0aC1wcHMgbm8tbXVsdGktcGFzcy1vcHQtcnBzIHNjZW5lY3V0LWJpYXM9MC4wNSBuby1vcHQtY3UtZGVsdGEtcXAgbm8tYXEtbW90aW9uIG5vLWhkcjEwIG5vLWhkcjEwLW9wdCBuby1kaGRyMTAtb3B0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'
+            },
+            av1_aac: {
+                initB64: 'AAAAIGZ0eXBpc281AAACAGlzbzVpc282YXYwMW1wNDEAAATebW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAAAAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAbx0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAEBAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAFYbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAC7gAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAABTb3VuZEhhbmRsZXIAAAABA21pbmYAAAAQc21oZAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAAx3N0YmwAAAB7c3RzZAAAAAAAAAABAAAAa21wNGEAAAAAAAAAAQAAAAAAAAAAAAIAEAAAAAC7gAAAAAAAM2VzZHMAAAAAA4CAgCIAAQAEgICAFEAVAAAAAAAIygAACMoFgICAAhGQBoCAgAECAAAAFGJ0cnQAAAAAAAAIygAACMoAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAgV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAGhbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAFfkAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABTG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAQxzdGJsAAAAwHN0c2QAAAAAAAAAAQAAALBhdjAxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABGExhdmM2MS4yMi4xMDAgbGliYW9tLWF2MQAAAAAAAAAAGP//AAAAGWF2MUOBCAwACgsAAABCq7/DcyvkAQAAAApmaWVsAQAAAAATY29scm5jbHgAAgACAAIAAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAABMQAAATEAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAABIbXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAIHRyZXgAAAAAAAAAAgAAAAEAAAAAAAAAAAAAAAAAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYxLjkuMTAw',
+                mediaB64: 'AAAA5G1vb2YAAAAQbWZoZAAAAAAAAAABAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAUdHJ1bgAAAAEAAABaAAAA7AAAAIB0cmFmAAAAHHRmaGQAAgA4AAAAAgAAOEAAAAA8AQEAAAAAABR0ZmR0AQAAAAAAAAAAAAAAAAAASHRydW4AAAIFAAAADAAAAwgCAAAAAAAAPAAAAB4AAAAVAAAAFQAAABUAAAAUAAAAFAAAABQAAAAUAAAAFAAAABQAAAAUAAADSW1kYXQhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwhEARgjBwKCwAAAEKrv8NzK+QBMi0QAJbAAACgACABxXi+qkTaSgP/DE05rySOX7nBDS+Sdoi6JL97ETaDUyQc+9MyHDADgIAAAAaaQAAAsAAIAP407rQNWNJ6O4Op4mwyEzAEwQACAEaKAAAAkAAIAPMZLCQyEzAGwgQEAEaKAAAAkAAIAOk95KAyEzAIxAiGAEaKAAAAkAAAAN13BuAyEjAKyA0YAEaKAAAAkAAAANf+OjISMAzQEaoIRooAAACQAAAA0bbcMhIwDuAWPBFGigAAAJAAAADLvzQyEjAQwFrO0UaKAAAAkAAAAMdImDISMBLAn1EaRooAAACQAAAAw1OYMhIwFMED42NGigAAAJAAAADAaKgyEjAWwgR1rEaKAAAAkAAAAL5OcA=='
+            },
+            aac_only: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAArltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABvHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAVhtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAEDbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADHc3RibAAAAHtzdHNkAAAAAAAAAAEAAABrbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAjKAAAIygWAgIACEZAGgICAAQIAAAAUYnRydAAAAAAAAAjKAAAIygAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=',
+                mediaB64: 'AAAAZG1vb2YAAAAQbWZoZAAAAAAAAAABAAAATHRyYWYAAAAcdGZoZAACADgAAAABAAAEAAAAAAYCAAAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAUdHJ1bgAAAAEAAABaAAAAbAAAAiRtZGF0IRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwcIRAEYIwc'
+            },
+            avc_only: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAAxBtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACE3RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAa9tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAFabWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABGnN0YmwAAADOc3RzZAAAAAAAAAABAAAAvmF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAAxYXZjQwFCwCn/4QAZZ0LAKdoB4AiflwEQAAADAEAAAAMDIPGDKgEABWjOAZcgAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAG/2AABv9gAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=',
+                mediaB64: 'AAAAmG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAgHRyYWYAAAAcdGZoZAACADgAAAABAAA4QAAAGlsBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABIdHJ1bgAAAgUAAAAMAAAAoAIAAAAAABpbAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAADAAAAAwAABrnbWRhdAAAAkUGBf//QdxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjQgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI0IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MSBkZWJsb2NrPTA6MDowIGFuYWx5c2U9MDowIG1lPWRpYSBzdWJtZT0wIHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0wIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PTAgdGhyZWFkcz0yNCBsb29rYWhlYWRfdGhyZWFkcz00IHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD0xMiBrZXlpbnRfbWluPTcgc2NlbmVjdXQ9MCBpbnRyYV9yZWZyZXNoPTAgcmM9Y3JmIG1idHJlZT0wIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTAAgAAAGA5liIQ6JigAFZOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrwAAAAAhBmiA6gAP8MAAAAAhBmkA+gAP8MAAAAAhBmmA+gAP8MAAAAAhBmoA+gAP8MAAAAAhBmqA+gAP8MAAAAAhBmsA+gAP8MAAAAAhBmuA+gAP8MAAAAAhBmwA+gAP8MAAAAAhBmyA+gAP8MAAAAAhBm0A+gAP8MAAAAAhBm2A+gAP8MA=='
+            },
+            hevc_only: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAADHNtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAALdnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAACxJtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAq9bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAKfXN0YmwAAAoxc3RzZAAAAAAAAAABAAAKIWhldjEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY1AAAAAAAAAAAAAAAY//8AAAmKaHZjQwEBYAAAAJAAAAAAAHjwAPz9+PgAAA8EIAABABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkAhAAEAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyEiAAEABkQBwHPBiScAAQkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAEC2AABAtgAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=',
+                mediaB64: 'AAAAmG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAgHRyYWYAAAAcdGZoZAACADgAAAABAAA4QAAAC5UBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABIdHJ1bgAAAgUAAAAMAAAAoAIAAAAAAAuVAAAAWwAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAA+QbWRhdAAAABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkAAAAArQgEBAWAAAAMAkAAAAwAAAwB4oAPAgBEHy5bpKTC8BaAgAAADAIAAAAMDIQAAAAZEAcBzwYkAAAkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAIqKAGsGUERayjGMYPe97nOc5znOc5rWta1rWtbGJ/lfFV1TAAAAwAAAwAAAwAAAwAz4Cl7qmAAAAMAAAMAAAMAAAMATkAqA2AAAAMAAAMAAAMAAAMACRgsIAAAAwAAAwAAAwAAAwAAh4AAAAMAAAMAAAMAAAMAAAMACMgAAAMAAAMAAAMAAAMAAAMANuAAAAMAAAMAAAMAAAMAAAMBWQAAAwAAAwAAAwAAAwAABdwAAAMAAAMAAAMAAAMAABnwAAADAAADAAADAAADAABEQAAAAwAAAwAAAwAAAwAA1YAAAAMAAAMAAAMAAAMAAjYAAAMAAAMAAAMAAAMABLwAAAMAAAMAAAMAAAMACRgAAAMAAAMAAAMAAAMAEXAAAAMAAAMAAAMAAAMAHpAAAAMAAAMAAAMAAAMAMCAAAAMAAAMAAAMAAAMASkAAAAMAAAMAAAMAAAMAZkAAAAMAAAMAAAMAAAMAjoAAAAMAAAMAAAMAAAMAsYAAAAMAAAMAAAMAAAMA2YAAAAMAAAMAAAMAAAMBCQAAAwAAAwAAAwAAAwEvAAADAAADAAADAAADAVMAAAMAAAMAAAMAAAMBgQAAAwAAAwAAAwAAAwGhAAADAAADAAADAAADAbsAAAMAAAMAAAMAAAMB1wAAAwAAAwAAAwAAAwHpAAADAAADAAADAAADAfsAAAMAAAMAAAMAAAMCBgAAAwAAAwAAAwAAAwISAAADAAADAAADAAADAhYAAABXAgHQCXiAygiVKqqqqqqqqqsAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0BH+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQGf4gMgIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdAh/iAygiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0Cn+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQMf4gMoIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdA5/iAyAiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0EH+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQSf4gMoIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdBR/iAyAiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0Fn+IDKCJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQ='
+            },
+            hvc1_only: {
+                initB64: 'AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAADHNtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAALdnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAACxJtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAV+QAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAq9bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAKfXN0YmwAAAoxc3RzZAAAAAAAAAABAAAKIWh2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAHgAQ4AEgAAABIAAAAAAAAAAEVTGF2YzYxLjIyLjEwMCBsaWJ4MjY1AAAAAAAAAAAAAAAY//8AAAmKaHZjQwEBYAAAAJAAAAAAAHjwAPz9+PgAAA8EoAABABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkChAAEAK0IBAQFgAAADAJAAAAMAAAMAeKADwIARB8uW6SkwvAWgIAAAAwCAAAADAyGiAAEABkQBwHPBiScAAQkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAAKZmllbAEAAAAAE2NvbHJuY2x4AAIAAgACAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAEC2AABAtgAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuOS4xMDA=',
+                mediaB64: 'AAAAmG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAgHRyYWYAAAAcdGZoZAACADgAAAABAAA4QAAAC5UBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABIdHJ1bgAAAgUAAAAMAAAAoAIAAAAAAAuVAAAAWwAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAABcAAAAXAAAAFwAAA+QbWRhdAAAABhAAQwB//8BYAAAAwCQAAADAAADAHi6AkAAAAArQgEBAWAAAAMAkAAAAwAAAwB4oAPAgBEHy5bpKTC8BaAgAAADAIAAAAMDIQAAAAZEAcBzwYkAAAkOTgEF////////////CSyi3gm1F0fbu1Wk/n/C/E54MjY1IChidWlsZCAyMTMpIC0gNC4wKzE5LTI2ZDJiYWIwOltXaW5kb3dzXVtHQ0MgMTQuMi4wXVs2NCBiaXRdIDhiaXQrMTBiaXQrMTJiaXQgLSBILjI2NS9IRVZDIGNvZGVjIC0gQ29weXJpZ2h0IDIwMTMtMjAxOCAoYykgTXVsdGljb3Jld2FyZSwgSW5jIC0gaHR0cDovL3gyNjUub3JnIC0gb3B0aW9uczogY3B1aWQ9MTExMTAzOSBmcmFtZS10aHJlYWRzPTQgbnVtYS1wb29scz0xNiB3cHAgbm8tcG1vZGUgbm8tcG1lIG5vLXBzbnIgbm8tc3NpbSBsb2ctbGV2ZWw9MCBiaXRkZXB0aD04IGlucHV0LWNzcD0xIGZwcz0yNS80IGlucHV0LXJlcz0xOTIweDEwODAgaW50ZXJsYWNlPTAgdG90YWwtZnJhbWVzPTAgbGV2ZWwtaWRjPTAgaGlnaC10aWVyPTEgdWhkLWJkPTAgcmVmPTEgbm8tYWxsb3ctbm9uLWNvbmZvcm1hbmNlIHJlcGVhdC1oZWFkZXJzIGFubmV4YiBuby1hdWQgbm8tZW9iIG5vLWVvcyBuby1ocmQgaW5mbyBoYXNoPTAgdGVtcG9yYWwtbGF5ZXJzPTAgb3Blbi1nb3AgbWluLWtleWludD0xMiBrZXlpbnQ9MTIgZ29wLWxvb2thaGVhZD0wIGJmcmFtZXM9MCBiLWFkYXB0PTAgbm8tYi1weXJhbWlkIGJmcmFtZS1iaWFzPTAgcmMtbG9va2FoZWFkPTUgbG9va2FoZWFkLXNsaWNlcz02IHNjZW5lY3V0PTAgbm8taGlzdC1zY2VuZWN1dCByYWRsPTAgbm8tc3BsaWNlIG5vLWludHJhLXJlZnJlc2ggY3R1PTMyIG1pbi1jdS1zaXplPTE2IG5vLXJlY3Qgbm8tYW1wIG1heC10dS1zaXplPTMyIHR1LWludGVyLWRlcHRoPTEgdHUtaW50cmEtZGVwdGg9MSBsaW1pdC10dT0wIHJkb3EtbGV2ZWw9MCBkeW5hbWljLXJkPTAuMDAgbm8tc3NpbS1yZCBuby1zaWduaGlkZSBuby10c2tpcCBuci1pbnRyYT0wIG5yLWludGVyPTAgbm8tY29uc3RyYWluZWQtaW50cmEgc3Ryb25nLWludHJhLXNtb290aGluZyBtYXgtbWVyZ2U9MiBsaW1pdC1yZWZzPTAgbm8tbGltaXQtbW9kZXMgbWU9MCBzdWJtZT0wIG1lcmFuZ2U9NTcgdGVtcG9yYWwtbXZwIG5vLWZyYW1lLWR1cCBuby1obWUgbm8td2VpZ2h0cCBuby13ZWlnaHRiIG5vLWFuYWx5emUtc3JjLXBpY3MgZGVibG9jaz0wOjAgbm8tc2FvIG5vLXNhby1ub24tZGVibG9jayByZD0yIHNlbGVjdGl2ZS1zYW89MCBlYXJseS1za2lwIHJza2lwIGZhc3QtaW50cmEgbm8tdHNraXAtZmFzdCBuby1jdS1sb3NzbGVzcyBuby1iLWludHJhIG5vLXNwbGl0cmQtc2tpcCByZHBlbmFsdHk9MCBwc3ktcmQ9Mi4wMCBwc3ktcmRvcT0wLjAwIG5vLXJkLXJlZmluZSBuby1sb3NzbGVzcyBjYnFwb2Zmcz0wIGNycXBvZmZzPTAgcmM9Y3JmIGNyZj01MS4wIHFjb21wPTAuNjAgcXBzdGVwPTQgc3RhdHMtd3JpdGU9MCBzdGF0cy1yZWFkPTAgaXByYXRpbz0xLjQwIGFxLW1vZGU9MSBhcS1zdHJlbmd0aD0wLjAwIGN1dHJlZSB6b25lLWNvdW50PTAgbm8tc3RyaWN0LWNiciBxZy1zaXplPTMyIG5vLXJjLWdyYWluIHFwbWF4PTY5IHFwbWluPTAgbm8tY29uc3QtdmJ2IHNhcj0xIG92ZXJzY2FuPTAgdmlkZW9mb3JtYXQ9NSByYW5nZT0wIGNvbG9ycHJpbT0yIHRyYW5zZmVyPTIgY29sb3JtYXRyaXg9MiBjaHJvbWFsb2M9MCBkaXNwbGF5LXdpbmRvdz0wIGNsbD0wLDAgbWluLWx1bWE9MCBtYXgtbHVtYT0yNTUgbG9nMi1tYXgtcG9jLWxzYj04IHZ1aS10aW1pbmctaW5mbyB2dWktaHJkLWluZm8gc2xpY2VzPTEgbm8tb3B0LXFwLXBwcyBuby1vcHQtcmVmLWxpc3QtbGVuZ3RoLXBwcyBuby1tdWx0aS1wYXNzLW9wdC1ycHMgc2NlbmVjdXQtYmlhcz0wLjA1IG5vLW9wdC1jdS1kZWx0YS1xcCBuby1hcS1tb3Rpb24gbm8taGRyMTAgbm8taGRyMTAtb3B0IG5vLWRoZHIxMC1vcHQgbm8taWRyLXJlY292ZXJ5LXNlaSBhbmFseXNpcy1yZXVzZS1sZXZlbD0wIGFuYWx5c2lzLXNhdmUtcmV1c2UtbGV2ZWw9MCBhbmFseXNpcy1sb2FkLXJldXNlLWxldmVsPTAgc2NhbGUtZmFjdG9yPTAgcmVmaW5lLWludHJhPTAgcmVmaW5lLWludGVyPTAgcmVmaW5lLW12PTEgcmVmaW5lLWN0dS1kaXN0b3J0aW9uPTAgbm8tbGltaXQtc2FvIGN0dS1pbmZvPTAgbm8tbG93cGFzcy1kY3QgcmVmaW5lLWFuYWx5c2lzLXR5cGU9MCBjb3B5LXBpYz0xIG1heC1hdXNpemUtZmFjdG9yPTEuMCBuby1keW5hbWljLXJlZmluZSBuby1zaW5nbGUtc2VpIG5vLWhldmMtYXEgbm8tc3Z0IG5vLWZpZWxkIHFwLWFkYXB0YXRpb24tcmFuZ2U9MS4wMCBzY2VuZWN1dC1hd2FyZS1xcD0wIGNvbmZvcm1hbmNlLXdpbmRvdy1vZmZzZXRzIHJpZ2h0PTAgYm90dG9tPTAgZGVjb2Rlci1tYXgtcmF0ZT0wIG5vLXZidi1saXZlLW11bHRpLXBhc3Mgbm8tbWNzdGYgbm8tc2JyY4AAAAIqKAGsGUERayjGMYPe97nOc5znOc5rWta1rWtbGJ/lfFV1TAAAAwAAAwAAAwAAAwAz4Cl7qmAAAAMAAAMAAAMAAAMATkAqA2AAAAMAAAMAAAMAAAMACRgsIAAAAwAAAwAAAwAAAwAAh4AAAAMAAAMAAAMAAAMAAAMACMgAAAMAAAMAAAMAAAMAAAMANuAAAAMAAAMAAAMAAAMAAAMBWQAAAwAAAwAAAwAAAwAABdwAAAMAAAMAAAMAAAMAABnwAAADAAADAAADAAADAABEQAAAAwAAAwAAAwAAAwAA1YAAAAMAAAMAAAMAAAMAAjYAAAMAAAMAAAMAAAMABLwAAAMAAAMAAAMAAAMACRgAAAMAAAMAAAMAAAMAEXAAAAMAAAMAAAMAAAMAHpAAAAMAAAMAAAMAAAMAMCAAAAMAAAMAAAMAAAMASkAAAAMAAAMAAAMAAAMAZkAAAAMAAAMAAAMAAAMAjoAAAAMAAAMAAAMAAAMAsYAAAAMAAAMAAAMAAAMA2YAAAAMAAAMAAAMAAAMBCQAAAwAAAwAAAwAAAwEvAAADAAADAAADAAADAVMAAAMAAAMAAAMAAAMBgQAAAwAAAwAAAwAAAwGhAAADAAADAAADAAADAbsAAAMAAAMAAAMAAAMB1wAAAwAAAwAAAwAAAwHpAAADAAADAAADAAADAfsAAAMAAAMAAAMAAAMCBgAAAwAAAwAAAwAAAwISAAADAAADAAADAAADAhYAAABXAgHQCXiAygiVKqqqqqqqqqsAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0BH+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQGf4gMgIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdAh/iAygiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0Cn+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQMf4gMoIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdA5/iAyAiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0EH+IDICJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQAAABYAgHQSf4gMoIlSqqqqqqqqqrAABvQAM2AAQsBYQGnAf4CWgK6AwIDUgOGA8oD/AQkBEwEdAR0BIQEnASkBLQExATEBMQEzATMBMwE1ATUBOQE1ATsBOwE9AAAAFgCAdBR/iAyAiVKqqqqqqqqqsAAG9AAzYABCwFhAacB/gJaAroDAgNSA4YDygP8BCQETAR0BHQEhAScBKQEtATEBMQExATMBMwEzATUBNQE5ATUBOwE7AT0AAAAWAIB0Fn+IDKCJUqqqqqqqqqqwAAb0ADNgAELAWEBpwH+AloCugMCA1IDhgPKA/wEJARMBHQEdASEBJwEpAS0BMQExATEBMwEzATMBNQE1ATkBNQE7ATsBPQ='
+            },
+            av1_only: {
+                initB64: 'AAAAIGZ0eXBpc281AAACAGlzbzVpc282YXYwMW1wNDEAAAMCbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAAAAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAgV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAGhbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAFfkAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABTG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAQxzdGJsAAAAwHN0c2QAAAAAAAAAAQAAALBhdjAxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABGExhdmM2MS4yMi4xMDAgbGliYW9tLWF2MQAAAAAAAAAAGP//AAAAGWF2MUOBCAwACgsAAABCq7/DcyvkAQAAAApmaWVsAQAAAAATY29scm5jbHgAAgACAAIAAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAABMQAAATEAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAobXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS45LjEwMA==',
+                mediaB64: 'AAAAmG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAgHRyYWYAAAAcdGZoZAACADgAAAABAAA4QAAAADwBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAABIdHJ1bgAAAgUAAAAMAAAAoAIAAAAAAAA8AAAAHgAAABUAAAAVAAAAFQAAABQAAAAUAAAAFAAAABQAAAAUAAAAFAAAABQAAAEtbWRhdAoLAAAAQqu/w3Mr5AEyLRAAlsAAAKAAIAHFeL6qRNpKA/8MTTmvJI5fucENL5J2iLokv3sRNoNTJBz70zIcMAOAgAAABppAAACwAAgA/jTutA1Y0no7g6nibDITMATBAAIARooAAACQAAgA8xksJDITMAbCBAQARooAAACQAAgA6T3koDITMAjECIYARooAAACQAAAA3XcG4DISMArIDRgARooAAACQAAAA1/46MhIwDNARqghGigAAAJAAAADRttwyEjAO4BY8EUaKAAAAkAAAAMu/NDISMBDAWs7RRooAAACQAAAAx0iYMhIwEsCfURpGigAAAJAAAADDU5gyEjAUwQPjY0aKAAAAkAAAAMBoqDISMBbCBHWsRooAAACQAAAAvk5w'
+            }
         };
         const neutralCmafDecodedCache = Object.create(null);
 
@@ -1055,14 +1145,25 @@
         function getNeutralCmafProfile(profileKey) {
             const key = (profileKey && NEUTRAL_CMAF_BASE64[profileKey]) ? profileKey : 'default';
             if (key === 'default') {
-                return { key: 'default', initBytes: neutralMp4InitBytes, mediaBytes: neutralMp4MediaBytes, isLegacyHalfSec: true };
+                if (!neutralCmafDecodedCache['default']) {
+                    neutralCmafDecodedCache['default'] = {
+                        key: 'default',
+                        initBytes: neutralMp4InitBytes,
+                        mediaBytes: neutralMp4MediaBytes,
+                        trackMeta: parseInitTrackMeta(neutralMp4InitBytes),
+                        isLegacyHalfSec: true
+                    };
+                }
+                return neutralCmafDecodedCache['default'];
             }
             if (!neutralCmafDecodedCache[key]) {
                 const entry = NEUTRAL_CMAF_BASE64[key];
+                const initBytes = base64ToUint8(entry.initB64);
                 neutralCmafDecodedCache[key] = {
                     key,
-                    initBytes: base64ToUint8(entry.initB64),
+                    initBytes,
                     mediaBytes: base64ToUint8(entry.mediaB64),
+                    trackMeta: parseInitTrackMeta(initBytes),
                     isLegacyHalfSec: false
                 };
             }
@@ -1094,11 +1195,16 @@
             return /(?:^|\/|[_-])init(?:[_.-]|$)|index-dvr(?:\.mp4)?$|stitched.*init/i.test(urlNoQuery);
         }
 
-        function resolveSegmentCodecs(urlStr, urlWithoutQuery, chName) {
+        function getDirectSegmentCodecs(urlStr, urlWithoutQuery) {
             if (typeof SegmentCodecByUrl !== 'undefined' && SegmentCodecByUrl) {
-                const mapped = SegmentCodecByUrl.get(urlStr) || SegmentCodecByUrl.get(urlWithoutQuery);
-                if (mapped) return mapped;
+                return SegmentCodecByUrl.get(urlStr) || SegmentCodecByUrl.get(urlWithoutQuery) || '';
             }
+            return '';
+        }
+
+        function resolveSegmentCodecs(urlStr, urlWithoutQuery, chName) {
+            const mapped = getDirectSegmentCodecs(urlStr, urlWithoutQuery);
+            if (mapped) return mapped;
             if (typeof StreamInfosByUrl !== 'undefined' && StreamInfosByUrl) {
                 const si = StreamInfosByUrl[urlStr] || StreamInfosByUrl[urlWithoutQuery];
                 if (si && si.ActiveCodecs) return si.ActiveCodecs;
@@ -1107,6 +1213,46 @@
                 return StreamInfos[chName].ActiveCodecs;
             }
             return '';
+        }
+
+        function isSegmentCodecVerifiedForProfile(urlStr, urlWithoutQuery, chName, targetProfile) {
+            const directCodecs = getDirectSegmentCodecs(urlStr, urlWithoutQuery);
+            if (directCodecs) {
+                const directProfile = selectNeutralMp4Profile(directCodecs);
+                return !targetProfile || targetProfile === 'default' || directProfile === targetProfile;
+            }
+            const distinctProfiles = new Set();
+            const si = (chName && typeof StreamInfos !== 'undefined' && StreamInfos) ? StreamInfos[chName] : null;
+            if (si && Array.isArray(si.ResolutionList)) {
+                for (let i = 0; i < si.ResolutionList.length; i++) {
+                    const p = selectNeutralMp4Profile(si.ResolutionList[i]?.Codecs || '');
+                    if (p && p !== 'default' && p !== 'aac_only') distinctProfiles.add(p);
+                }
+            }
+            const prefix = `${chName || ''}|`;
+            for (const key of Object.keys(lastValidInitSegmentByKey)) {
+                if (key.startsWith(prefix)) {
+                    const p = key.slice(prefix.length);
+                    if (p && p !== 'default') distinctProfiles.add(p);
+                }
+            }
+            for (const key of Object.keys(hasServedRealInitByKey)) {
+                if (key.startsWith(prefix) && hasServedRealInitByKey[key]) {
+                    const p = key.slice(prefix.length);
+                    if (p && p !== 'default') distinctProfiles.add(p);
+                }
+            }
+            if (distinctProfiles.size > 1) return false;
+            if (!targetProfile || targetProfile === 'default') return distinctProfiles.size === 0;
+            if (si && Array.isArray(si.ResolutionList) && si.ResolutionList.length > 0 && distinctProfiles.size === 1) {
+                return distinctProfiles.has(targetProfile);
+            }
+            // Allow standard single-codec AVC-only streams when no master ResolutionList was seen yet
+            // (never allow unmapped segments into specialized HEVC/AV1/AAC-only buckets without positive confirmation).
+            if (targetProfile === 'avc_aac' && distinctProfiles.size === 1 && distinctProfiles.has('avc_aac')) {
+                return true;
+            }
+            return false;
         }
 
         function isProfileCompatible(cachedSeg, requestedProfile) {
@@ -1130,10 +1276,198 @@
         const sourceBufferUsesNeutralInitByKey = Object.create(null);
         const hasServedRealInitByKey = Object.create(null);
         const neutralInitSeqByChannel = Object.create(null);
+        const neutralInitRestoreClaimedByKey = Object.create(null);
+        const lastServedFillerEndByKey = Object.create(null);
+        const liveFillerSeqByKey = Object.create(null);
+        const initEpochByKey = Object.create(null);
+        const lastLivePresentationSecByChannel = Object.create(null);
+        const neutralBaseEpochSecByKey = Object.create(null);
+        const neutralLastEndSecByKey = Object.create(null);
+        const liveDiscontinuityResetByChannel = Object.create(null);
+        const pendingDiscontinuityForNeutralRestoreByChannel = Object.create(null);
+        let highResCleanPollState = null;
         let lastNotifiedNeutralMediaState = null;
         let lastNotifiedNeutralMediaChannel = '';
         let neutralTsRepeatCounter = 0;
+        let neutralTsCcByPid = Object.create(null);
         let activeWorkerChannel = '';
+
+        function recordLivePresentationSec(chName, timingByTrack, trackMeta) {
+            if (!chName || !timingByTrack || !trackMeta || !trackMeta.timescaleByTrack) return;
+            let maxEndSec = 0;
+            for (const tid of Object.keys(timingByTrack)) {
+                const ts = trackMeta.timescaleByTrack[tid];
+                const tInfo = timingByTrack[tid];
+                if (ts > 0 && tInfo && typeof tInfo.endTfdt === 'bigint' && tInfo.endTfdt > 0n) {
+                    const sec = Number(tInfo.endTfdt) / ts;
+                    if (Number.isFinite(sec) && sec > maxEndSec) {
+                        maxEndSec = sec;
+                    }
+                }
+            }
+            if (maxEndSec > 0) {
+                const prev = lastLivePresentationSecByChannel[chName] || 0;
+                if (maxEndSec >= prev || (prev - maxEndSec) > 3600) {
+                    lastLivePresentationSecByChannel[chName] = maxEndSec;
+                }
+            }
+        }
+
+        function noteLiveDiscontinuityReset(chName) {
+            if (!chName) return;
+            const norm = String(chName).toLowerCase();
+            liveDiscontinuityResetByChannel[norm] = Date.now();
+            delete pendingDiscontinuityForNeutralRestoreByChannel[norm];
+        }
+
+        function hasRecentLiveDiscontinuityReset(chName) {
+            if (!chName) return false;
+            const ts = liveDiscontinuityResetByChannel[String(chName).toLowerCase()] || 0;
+            return ts > 0 && (Date.now() - ts) < 30000;
+        }
+
+        function consumePendingDiscontinuityReset(chName) {
+            if (!chName) return false;
+            const norm = String(chName).toLowerCase();
+            const ts = pendingDiscontinuityForNeutralRestoreByChannel[norm] || 0;
+            delete pendingDiscontinuityForNeutralRestoreByChannel[norm];
+            return ts > 0 && (Date.now() - ts) < 30000;
+        }
+
+        function stopHighResCleanPoll() {
+            if (!highResCleanPollState) return;
+            const prev = highResCleanPollState;
+            highResCleanPollState = null;
+            if (prev.timerId !== null) {
+                try { clearTimeout(prev.timerId); } catch {}
+                prev.timerId = null;
+            }
+            if (prev.abortController) {
+                try { prev.abortController.abort(); } catch {}
+                prev.abortController = null;
+            }
+            if (prev.channel && typeof StreamInfos !== 'undefined' && StreamInfos[prev.channel]) {
+                StreamInfos[prev.channel].highResSwapActive = false;
+                StreamInfos[prev.channel].lastHighResSwapSentAt = 0;
+            }
+        }
+
+        function startHighResCleanPoll(streamInfo, highResUrl, fetchFn) {
+            if (!streamInfo || !highResUrl || typeof fetchFn !== 'function') return;
+            if (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) return;
+            const cleanCh = (streamInfo.ChannelName || activeWorkerChannel || '').toLowerCase();
+            if (!cleanCh) return;
+            if (highResCleanPollState && highResCleanPollState.channel === cleanCh && highResCleanPollState.url === highResUrl) {
+                return;
+            }
+            stopHighResCleanPoll();
+            const pollIntervalMs = (typeof HighResPollIntervalMs === 'number' && HighResPollIntervalMs >= 10)
+                ? HighResPollIntervalMs
+                : 4500;
+            const state = {
+                channel: cleanCh,
+                url: highResUrl,
+                timerId: null,
+                abortController: null,
+                consecutiveCleanPolls: 0,
+                failureCount: 0,
+                pollCount: 0
+            };
+            highResCleanPollState = state;
+
+            const scheduleNext = () => {
+                if (highResCleanPollState !== state) return;
+                if (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) {
+                    stopHighResCleanPoll();
+                    return;
+                }
+                const tid = setTimeout(runPoll, pollIntervalMs);
+                if (tid && typeof tid.unref === 'function') tid.unref();
+                state.timerId = tid;
+            };
+
+            const runPoll = async () => {
+                state.timerId = null;
+                if (highResCleanPollState !== state) return;
+                if (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) {
+                    stopHighResCleanPoll();
+                    return;
+                }
+                if (activeWorkerChannel && activeWorkerChannel.toLowerCase() !== state.channel) {
+                    stopHighResCleanPoll();
+                    return;
+                }
+                if (state.pollCount >= 65 || state.failureCount >= 4) {
+                    stopHighResCleanPoll();
+                    streamInfo.highResSwapActive = false;
+                    return;
+                }
+                state.pollCount++;
+                const ac = (typeof AbortController === 'function') ? new AbortController() : null;
+                state.abortController = ac;
+                const reqTimeout = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, 4000) : null;
+                if (reqTimeout && typeof reqTimeout.unref === 'function') reqTimeout.unref();
+                try {
+                    const resp = await fetchFn(state.url, ac ? { signal: ac.signal } : undefined);
+                    if (highResCleanPollState !== state || (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled)) {
+                        stopHighResCleanPoll();
+                        return;
+                    }
+                    if (!resp || !resp.ok) {
+                        state.failureCount += (resp && (resp.status === 403 || resp.status === 404 || resp.status === 410)) ? 2 : 1;
+                        state.consecutiveCleanPolls = 0;
+                        if (state.failureCount >= 4) {
+                            stopHighResCleanPoll();
+                            streamInfo.highResSwapActive = false;
+                            return;
+                        }
+                        scheduleNext();
+                        return;
+                    }
+                    const plText = await resp.text();
+                    if (highResCleanPollState !== state || (typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled)) {
+                        stopHighResCleanPoll();
+                        return;
+                    }
+                    const hasMedia = typeof plText === 'string' && plText.includes('#EXTINF:');
+                    const hasAds = typeof playlistHasAdTags === 'function'
+                        ? playlistHasAdTags(plText)
+                        : Boolean(plText && (plText.includes(typeof AdSignifier !== 'undefined' ? AdSignifier : 'stitched') || plText.includes('X-TV-TWITCH-AD') || plText.includes('#EXT-X-CUE-OUT')));
+                    if (hasMedia && !hasAds) {
+                        state.failureCount = 0;
+                        state.consecutiveCleanPolls++;
+                        if (state.consecutiveCleanPolls >= 2) {
+                            stopHighResCleanPoll();
+                            streamInfo.highResSwapActive = false;
+                            if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+                                self.postMessage({ key: 'RestoreHighResQuality', channel: state.channel, reason: 'ad-break-ended' });
+                                self.postMessage({ key: 'AdBlockDiagnostic', event: 'highres-clean-confirmed', channel: state.channel });
+                            }
+                            return;
+                        }
+                    } else {
+                        state.consecutiveCleanPolls = 0;
+                    }
+                } catch {
+                    if (highResCleanPollState !== state) return;
+                    state.failureCount++;
+                    state.consecutiveCleanPolls = 0;
+                } finally {
+                    if (reqTimeout !== null) clearTimeout(reqTimeout);
+                    if (state.abortController === ac) state.abortController = null;
+                }
+                scheduleNext();
+            };
+
+            scheduleNext();
+        }
+
+        if (typeof self !== 'undefined') {
+            self._noteLiveDiscontinuityReset = noteLiveDiscontinuityReset;
+            self._consumePendingDiscontinuityReset = consumePendingDiscontinuityReset;
+            self._startHighResCleanPoll = startHighResCleanPoll;
+            self._stopHighResCleanPoll = stopHighResCleanPoll;
+        }
 
         function concatUint8Arrays(first, second) {
             const out = new Uint8Array(first.byteLength + second.byteLength);
@@ -1179,10 +1513,14 @@
         }
 
         function markNeutralInitServed(chName, profileKey) {
+            const wasNeutral = isNeutralInitActive(chName, profileKey);
             const key = `${chName || ''}|${profileKey || 'default'}`;
             sourceBufferUsesNeutralInitByKey[key] = true;
             const chKey = chName || '';
             neutralInitSeqByChannel[chKey] = (neutralInitSeqByChannel[chKey] || 0) + 1;
+            if (!wasNeutral && chKey) {
+                delete liveDiscontinuityResetByChannel[String(chKey).toLowerCase()];
+            }
         }
 
         function isNeutralInitActive(chName, profileKey) {
@@ -1193,13 +1531,84 @@
             return false;
         }
 
+        function getAliasMax(mapObj, chName, profileKey, fallback = 0) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            let maxVal = fallback;
+            for (let i = 0; i < keys.length; i++) {
+                const v = mapObj[keys[i]];
+                if (typeof v === 'number' && v > maxVal) maxVal = v;
+            }
+            return maxVal;
+        }
+
+        function setAliasValue(mapObj, chName, profileKey, value) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                mapObj[keys[i]] = value;
+            }
+        }
+
+        function deleteAliasKeys(mapObj, chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                delete mapObj[keys[i]];
+            }
+        }
+
+        function getLiveFillerSeq(chName, profileKey) {
+            return getAliasMax(liveFillerSeqByKey, chName, profileKey, 0);
+        }
+
+        function bumpLiveFillerSeq(chName, profileKey) {
+            const next = getLiveFillerSeq(chName, profileKey) + 1;
+            setAliasValue(liveFillerSeqByKey, chName, profileKey, next);
+            return next;
+        }
+
+        function getInitEpoch(chName, profileKey) {
+            return getAliasMax(initEpochByKey, chName, profileKey, 0);
+        }
+
+        function bumpInitEpoch(chName, profileKey) {
+            const next = getInitEpoch(chName, profileKey) + 1;
+            setAliasValue(initEpochByKey, chName, profileKey, next);
+            return next;
+        }
+
+        function getCachedMediaForProfile(chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                const candidate = lastValidMediaSegmentByKey[keys[i]];
+                if (candidate && candidate.buffer && !candidate.isTs && isSameChannel(candidate, chName)) {
+                    return candidate;
+                }
+            }
+            const chanMedia = chName ? lastValidMediaSegmentByChannel[chName] : null;
+            if (chanMedia && !chanMedia.isTs && isProfileCompatible(chanMedia, profileKey) && isSameChannel(chanMedia, chName)) {
+                return chanMedia;
+            }
+            return (isProfileCompatible(lastValidMediaSegment, profileKey) && !lastValidMediaSegment.isTs && isSameChannel(lastValidMediaSegment, chName))
+                ? lastValidMediaSegment
+                : null;
+        }
+
+        function getLastServedFillerEndForProfile(chName, profileKey) {
+            const keys = getProfileAliasKeys(chName, profileKey);
+            for (let i = 0; i < keys.length; i++) {
+                if (lastServedFillerEndByKey[keys[i]]) return lastServedFillerEndByKey[keys[i]];
+            }
+            return null;
+        }
+
+        function getCanonicalRestoreKey(chName, profileKey) {
+            const norm = (!profileKey || profileKey === 'default') ? 'avc_aac' : profileKey;
+            return `${chName || ''}|${norm}`;
+        }
+
         function hasRealInitForProfile(chName, profileKey) {
             const keys = getProfileAliasKeys(chName, profileKey);
             for (let i = 0; i < keys.length; i++) {
                 if (hasServedRealInitByKey[keys[i]]) return true;
-            }
-            if (profileKey && profileKey !== 'default' && hasServedRealInitByKey[`${chName || ''}|default`]) {
-                return true;
             }
             return false;
         }
@@ -1213,6 +1622,11 @@
                 }
                 if (profileKey && profileKey !== 'default') {
                     delete sourceBufferUsesNeutralInitByKey[`${chName || ''}|default`];
+                }
+                if (chName) {
+                    const normCh = String(chName).toLowerCase();
+                    delete liveDiscontinuityResetByChannel[normCh];
+                    delete pendingDiscontinuityForNeutralRestoreByChannel[normCh];
                 }
             }
         }
@@ -1248,28 +1662,158 @@
             const u8 = new Uint8Array(buf);
             const detectedProfile = detectInitBoxCodecProfile(u8);
             const effProfile = detectedProfile !== 'default' ? detectedProfile : expectedProfile;
-            const entry = { buffer: buf, contentType, url: urlStr, urlWithoutQuery, channelName: chName, codecProfile: effProfile };
+            const initKey = `${chName || ''}|${effProfile}`;
+            const aliasKeys = getProfileAliasKeys(chName, effProfile);
+            let prevInit = lastValidInitSegmentByKey[initKey] || null;
+            if (!prevInit) {
+                for (let i = 0; i < aliasKeys.length; i++) {
+                    if (lastValidInitSegmentByKey[aliasKeys[i]]) {
+                        prevInit = lastValidInitSegmentByKey[aliasKeys[i]];
+                        break;
+                    }
+                }
+            }
+            const nextUrlNoQ = urlWithoutQuery || (urlStr ? urlStr.split('?')[0] : '');
+            const prevUrlNoQ = prevInit ? (prevInit.urlWithoutQuery || (prevInit.url ? prevInit.url.split('?')[0] : '')) : '';
+            const urlChanged = Boolean(prevUrlNoQ && nextUrlNoQ && prevUrlNoQ !== nextUrlNoQ);
+            const byteLenChanged = Boolean(prevInit && prevInit.buffer && prevInit.buffer.byteLength !== buf.byteLength);
+            const initBaseChanged = urlChanged || byteLenChanged;
+            if (initBaseChanged) {
+                deleteAliasKeys(lastValidMediaSegmentByKey, chName, effProfile);
+                deleteAliasKeys(fmp4RepeatCounterByKey, chName, effProfile);
+                deleteAliasKeys(lastServedFillerEndByKey, chName, effProfile);
+                deleteAliasKeys(neutralFmp4RepeatCounterByKey, chName, effProfile);
+                deleteAliasKeys(neutralBaseEpochSecByKey, chName, effProfile);
+                deleteAliasKeys(neutralLastEndSecByKey, chName, effProfile);
+                bumpInitEpoch(chName, effProfile);
+                if (chName && lastValidMediaSegmentByChannel[chName] && isProfileCompatible(lastValidMediaSegmentByChannel[chName], effProfile)) {
+                    delete lastValidMediaSegmentByChannel[chName];
+                }
+                if (lastValidMediaSegment && isSameChannel(lastValidMediaSegment, chName) && isProfileCompatible(lastValidMediaSegment, effProfile)) {
+                    lastValidMediaSegment = null;
+                    fmp4RepeatCounter = 0;
+                }
+            }
+            const trackMeta = parseInitTrackMeta(u8);
+            const entry = {
+                buffer: buf,
+                contentType,
+                url: urlStr,
+                urlWithoutQuery: nextUrlNoQ,
+                channelName: chName,
+                codecProfile: effProfile,
+                trackMeta
+            };
             lastValidInitSegment = entry;
             if (chName) lastValidInitSegmentByChannel[chName] = entry;
-            lastValidInitSegmentByKey[`${chName || ''}|${effProfile}`] = entry;
-            markRealInitServed(chName, effProfile, expectedSeq);
-            if (effProfile !== expectedProfile) {
-                markRealInitServed(chName, expectedProfile, expectedSeq);
+            for (let i = 0; i < aliasKeys.length; i++) {
+                if (aliasKeys[i] !== initKey) delete lastValidInitSegmentByKey[aliasKeys[i]];
             }
+            lastValidInitSegmentByKey[initKey] = entry;
+            markRealInitServed(chName, effProfile, expectedSeq);
             return entry;
         }
 
-        function cacheLiveMediaEntry(buf, contentType, urlStr, chName, profileKey) {
-            const cacheKey = `${chName || ''}|${profileKey || 'default'}`;
-            const entry = { buffer: buf, contentType, isTs: false, url: urlStr, channelName: chName, codecProfile: profileKey || 'default' };
+        function cacheLiveMediaEntry(buf, contentType, urlStr, chName, profileKey, expectedFillerSeq, expectedInitEpoch) {
+            const normProfile = profileKey || 'default';
+            const cacheKey = `${chName || ''}|${normProfile}`;
+            const aliasKeys = getProfileAliasKeys(chName, normProfile);
+            const u8 = new Uint8Array(buf);
+            const cachedInit = getCachedInitForProfile(chName, normProfile);
+            const timingByTrack = extractFmp4TimingSummary(u8, cachedInit?.trackMeta || null);
+            recordLivePresentationSec(chName, timingByTrack, cachedInit?.trackMeta || null);
+            let existing = lastValidMediaSegmentByKey[cacheKey] || null;
+            if (!existing) {
+                for (let i = 0; i < aliasKeys.length; i++) {
+                    if (lastValidMediaSegmentByKey[aliasKeys[i]]) {
+                        existing = lastValidMediaSegmentByKey[aliasKeys[i]];
+                        break;
+                    }
+                }
+            }
+
+            if (typeof expectedInitEpoch === 'number' && expectedInitEpoch !== getInitEpoch(chName, normProfile)) {
+                return existing;
+            }
+
+            if (existing && existing.timingByTrack && timingByTrack) {
+                for (const tid of Object.keys(timingByTrack)) {
+                    const prevTrack = existing.timingByTrack[tid];
+                    const isUint32Wrap = prevTrack && prevTrack.firstTfdt > 0xf0000000n && timingByTrack[tid].firstTfdt < 0x10000000n;
+                    if (prevTrack && !isUint32Wrap && timingByTrack[tid].firstTfdt < prevTrack.firstTfdt) {
+                        return existing;
+                    }
+                }
+            }
+
+            if (typeof expectedFillerSeq === 'number' && expectedFillerSeq !== getLiveFillerSeq(chName, normProfile)) {
+                return existing;
+            }
+
+            const entry = {
+                buffer: buf,
+                contentType,
+                isTs: false,
+                url: urlStr,
+                channelName: chName,
+                codecProfile: normProfile,
+                timingByTrack
+            };
             lastValidMediaSegment = entry;
             if (chName) lastValidMediaSegmentByChannel[chName] = entry;
+            for (let i = 0; i < aliasKeys.length; i++) {
+                if (aliasKeys[i] !== cacheKey) delete lastValidMediaSegmentByKey[aliasKeys[i]];
+            }
             lastValidMediaSegmentByKey[cacheKey] = entry;
-            fmp4RepeatCounter = 0;
-            neutralFmp4RepeatCounter = 0;
-            fmp4RepeatCounterByKey[cacheKey] = 0;
-            neutralFmp4RepeatCounterByKey[cacheKey] = 0;
-            notifyNeutralMediaState(false, chName);
+
+            const lastServedEnd = getLastServedFillerEndForProfile(chName, normProfile);
+            let requiredCounterFloor = 0;
+            let behindActiveFiller = false;
+            if (lastServedEnd && timingByTrack) {
+                for (const tid of Object.keys(lastServedEnd)) {
+                    const trackTiming = timingByTrack[tid];
+                    const isUint32Wrap = trackTiming && lastServedEnd[tid] > 0xf0000000n && trackTiming.firstTfdt < 0x10000000n;
+                    if (trackTiming && !isUint32Wrap && trackTiming.firstTfdt < lastServedEnd[tid]) {
+                        behindActiveFiller = true;
+                        if (trackTiming.duration > 0n) {
+                            const neededStep = Number((lastServedEnd[tid] - trackTiming.firstTfdt + trackTiming.duration - 1n) / trackTiming.duration);
+                            if (neededStep - 1 > requiredCounterFloor) {
+                                requiredCounterFloor = neededStep - 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (behindActiveFiller) {
+                setAliasValue(fmp4RepeatCounterByKey, chName, normProfile, requiredCounterFloor);
+                fmp4RepeatCounter = requiredCounterFloor;
+            } else {
+                fmp4RepeatCounter = 0;
+                setAliasValue(fmp4RepeatCounterByKey, chName, normProfile, 0);
+                deleteAliasKeys(lastServedFillerEndByKey, chName, normProfile);
+            }
+
+            const activeNeutralEndSec = getAliasMax(neutralLastEndSecByKey, chName, normProfile, 0);
+            let liveStartSec = 0;
+            if (activeNeutralEndSec > 0 && timingByTrack && cachedInit?.trackMeta?.timescaleByTrack) {
+                for (const tid of Object.keys(timingByTrack)) {
+                    const ts = cachedInit.trackMeta.timescaleByTrack[tid];
+                    const tInfo = timingByTrack[tid];
+                    if (ts > 0 && tInfo && typeof tInfo.firstTfdt === 'bigint' && tInfo.firstTfdt > 0n) {
+                        const sec = Number(tInfo.firstTfdt) / ts;
+                        if (Number.isFinite(sec) && sec > liveStartSec) liveStartSec = sec;
+                    }
+                }
+            }
+            const behindActiveNeutral = Boolean(activeNeutralEndSec > 0 && liveStartSec > 0 && liveStartSec < activeNeutralEndSec - 0.5 && (activeNeutralEndSec - liveStartSec) < 3600);
+            if (!behindActiveNeutral) {
+                neutralFmp4RepeatCounter = 0;
+                setAliasValue(neutralFmp4RepeatCounterByKey, chName, normProfile, 0);
+                deleteAliasKeys(neutralBaseEpochSecByKey, chName, normProfile);
+                deleteAliasKeys(neutralLastEndSecByKey, chName, normProfile);
+                notifyNeutralMediaState(false, chName);
+            }
             return entry;
         }
 
@@ -1297,33 +1841,58 @@
             for (const key of Object.keys(hasServedRealInitByKey)) {
                 if (key.startsWith(prefix)) delete hasServedRealInitByKey[key];
             }
+            for (const key of Object.keys(neutralInitRestoreClaimedByKey)) {
+                if (key.startsWith(prefix)) delete neutralInitRestoreClaimedByKey[key];
+            }
+            for (const key of Object.keys(lastServedFillerEndByKey)) {
+                if (key.startsWith(prefix)) delete lastServedFillerEndByKey[key];
+            }
+            for (const key of Object.keys(liveFillerSeqByKey)) {
+                if (key.startsWith(prefix)) delete liveFillerSeqByKey[key];
+            }
+            for (const key of Object.keys(initEpochByKey)) {
+                if (key.startsWith(prefix)) delete initEpochByKey[key];
+            }
+            for (const key of Object.keys(neutralBaseEpochSecByKey)) {
+                if (key.startsWith(prefix)) delete neutralBaseEpochSecByKey[key];
+            }
+            for (const key of Object.keys(neutralLastEndSecByKey)) {
+                if (key.startsWith(prefix)) delete neutralLastEndSecByKey[key];
+            }
             delete neutralInitSeqByChannel[chName || ''];
             if (chName) {
                 delete lastValidInitSegmentByChannel[chName];
                 delete lastValidMediaSegmentByChannel[chName];
+                delete lastLivePresentationSecByChannel[chName];
+                delete liveDiscontinuityResetByChannel[String(chName).toLowerCase()];
+                delete pendingDiscontinuityForNeutralRestoreByChannel[String(chName).toLowerCase()];
             }
+            stopHighResCleanPoll();
             lastValidInitSegment = null;
             lastValidMediaSegment = null;
             fmp4RepeatCounter = 0;
             neutralFmp4RepeatCounter = 0;
             neutralTsRepeatCounter = 0;
+            neutralTsCcByPid = Object.create(null);
             notifyNeutralMediaState(false, chName);
         }
         if (typeof self !== 'undefined') {
             self._resetChannelMediaCaches = resetChannelMediaCaches;
+            self._cloneAndAdvanceFmp4 = cloneAndAdvanceFmp4;
         }
 
-        function cloneAndAdvanceTs(baseU8, repeatIndex) {
+        function cloneAndAdvanceTs(baseU8, repeatIndex, ccState) {
             if (!baseU8 || baseU8.byteLength < 188) return baseU8;
-            const subCount = 8; // 8 * 0.25s = 2.00s per segment
+            const subCount = 3; // 3 * 57600 ticks (0.640000s) = 1.920000s aligned to 48kHz AAC frames with 0.0ms A/V drift and <= 2.0s duration
+            const MOD33 = 0x200000000; // 2^33
             const pktLen = baseU8.byteLength;
             const numPkts = Math.floor(pktLen / 188);
             const out = new Uint8Array(pktLen * subCount);
-            const ccByPid = Object.create(null);
+            const ccByPid = (ccState && typeof ccState === 'object') ? ccState : Object.create(null);
             const writePts33 = (arr, pos, ptsVal, prefixBits) => {
-                const v = Math.floor(ptsVal);
+                const v = ((Math.floor(ptsVal) % MOD33) + MOD33) % MOD33;
                 const b32_30 = Math.floor(v / 0x40000000) & 0x07;
-                const b29_15 = (v >>> 15) & 0x7fff;
+                const b29_15 = Math.floor(v / 0x8000) & 0x7fff;
                 const b14_0 = v & 0x7fff;
                 arr[pos] = ((prefixBits & 0xf0) | (b32_30 << 1) | 1) & 0xff;
                 arr[pos + 1] = (b29_15 >>> 7) & 0xff;
@@ -1335,24 +1904,132 @@
                 const b32_30 = (arr[pos] >>> 1) & 0x07;
                 const b29_15 = (arr[pos + 1] << 7) | (arr[pos + 2] >>> 1);
                 const b14_0 = (arr[pos + 3] << 7) | (arr[pos + 4] >>> 1);
-                return b32_30 * 0x40000000 + (b29_15 << 15) + b14_0;
+                return b32_30 * 0x40000000 + b29_15 * 0x8000 + b14_0;
             };
+            const readPcrBase = (arr, pos) => (
+                arr[pos] * 33554432 +
+                arr[pos + 1] * 131072 +
+                arr[pos + 2] * 512 +
+                arr[pos + 3] * 2 +
+                ((arr[pos + 4] >>> 7) & 1)
+            );
+            const writePcrBase = (arr, pos, pcrVal) => {
+                const v = ((Math.floor(pcrVal) % MOD33) + MOD33) % MOD33;
+                const hi = Math.floor(v / 2);
+                arr[pos] = Math.floor(hi / 16777216) & 0xff;
+                arr[pos + 1] = Math.floor(hi / 65536) & 0xff;
+                arr[pos + 2] = Math.floor(hi / 256) & 0xff;
+                arr[pos + 3] = hi & 0xff;
+                arr[pos + 4] = ((v & 1) << 7) | (arr[pos + 4] & 0x7f);
+            };
+            // Measure true elementary stream payload duration (sample-accurate ADTS for AAC, PTS delta for video)
+            // so stepTicks stays aligned to 48000 ticks (0.5333s = 25 x 48kHz AAC frames -> 0ms audio gaps).
+            const ptsListBySid = Object.create(null);
+            const audioPidToSid = Object.create(null);
+            const audioPayloadChunksByPid = Object.create(null);
+            const ADTS_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+            for (let p = 0; p < numPkts; p++) {
+                const o = p * 188;
+                if (baseU8[o] !== 0x47) continue;
+                const pusi = !!(baseU8[o + 1] & 0x40);
+                const pid = ((baseU8[o + 1] & 0x1f) << 8) | baseU8[o + 2];
+                const afc = (baseU8[o + 3] >>> 4) & 0x03;
+                if (!(afc & 0x01)) continue;
+                let pay = o + 4;
+                if (afc === 3) pay += 1 + baseU8[o + 4];
+                if (pay >= o + 188) continue;
+                if (pusi && pay + 14 <= o + 188 && baseU8[pay] === 0 && baseU8[pay + 1] === 0 && baseU8[pay + 2] === 1) {
+                    const sid = baseU8[pay + 3];
+                    if (sid >= 0xc0 && sid <= 0xef) {
+                        const ptsDtsFlags = (baseU8[pay + 7] >>> 6) & 0x03;
+                        if (ptsDtsFlags === 2 || ptsDtsFlags === 3) {
+                            const pts = readPts33(baseU8, pay + 9);
+                            if (!ptsListBySid[sid]) ptsListBySid[sid] = [];
+                            ptsListBySid[sid].push(pts);
+                        }
+                        if (sid >= 0xc0 && sid <= 0xdf) {
+                            audioPidToSid[pid] = sid;
+                            const pesHdrLen = 9 + baseU8[pay + 8];
+                            if (pay + pesHdrLen < o + 188) {
+                                if (!audioPayloadChunksByPid[pid]) audioPayloadChunksByPid[pid] = [];
+                                audioPayloadChunksByPid[pid].push(baseU8.subarray(pay + pesHdrLen, o + 188));
+                            }
+                        }
+                    }
+                } else if (!pusi && audioPidToSid[pid] !== undefined) {
+                    if (!audioPayloadChunksByPid[pid]) audioPayloadChunksByPid[pid] = [];
+                    audioPayloadChunksByPid[pid].push(baseU8.subarray(pay, o + 188));
+                }
+            }
+            const adtsDurationBySid = Object.create(null);
+            for (const pidKey of Object.keys(audioPayloadChunksByPid)) {
+                const chunks = audioPayloadChunksByPid[pidKey];
+                let totalBytes = 0;
+                for (let c = 0; c < chunks.length; c++) totalBytes += chunks[c].byteLength;
+                const flat = new Uint8Array(totalBytes);
+                let writeOff = 0;
+                for (let c = 0; c < chunks.length; c++) {
+                    flat.set(chunks[c], writeOff);
+                    writeOff += chunks[c].byteLength;
+                }
+                let pos = 0;
+                let adtsTicks = 0;
+                let parsedFrames = 0;
+                while (pos + 7 <= flat.length) {
+                    if (flat[pos] !== 0xff || (flat[pos + 1] & 0xf0) !== 0xf0) break;
+                    const srIdx = (flat[pos + 2] >>> 2) & 0x0f;
+                    const sampleRate = ADTS_SAMPLE_RATES[srIdx] || 0;
+                    const frameLen = ((flat[pos + 3] & 0x03) << 11) | (flat[pos + 4] << 3) | (flat[pos + 5] >>> 5);
+                    if (frameLen < 7 || pos + frameLen > flat.length || sampleRate <= 0) break;
+                    adtsTicks += (1024 * 90000) / sampleRate;
+                    parsedFrames++;
+                    pos += frameLen;
+                }
+                if (parsedFrames > 0 && pos === flat.length) {
+                    adtsDurationBySid[audioPidToSid[pidKey]] = Math.round(adtsTicks);
+                }
+            }
+            let stepTicks = 48000;
+            for (const sid of Object.keys(ptsListBySid)) {
+                let streamDur = adtsDurationBySid[sid] || 0;
+                if (streamDur <= 0) {
+                    const list = ptsListBySid[sid];
+                    if (list.length >= 2) {
+                        const span = list[list.length - 1] - list[0];
+                        const lastDelta = list[list.length - 1] - list[list.length - 2];
+                        if (span > 0) {
+                            streamDur = span + (lastDelta > 0 ? lastDelta : Math.ceil(span / (list.length - 1)));
+                        }
+                    }
+                }
+                if (streamDur > stepTicks) {
+                    stepTicks = streamDur;
+                }
+            }
             for (let s = 0; s < subCount; s++) {
                 const subOffset = s * pktLen;
                 out.set(baseU8, subOffset);
-                const tickOffset = (Math.max(0, repeatIndex) * subCount + s) * 22500;
+                const tickOffset = (Math.max(0, repeatIndex) * subCount + s) * stepTicks;
                 for (let p = 0; p < numPkts; p++) {
                     const o = subOffset + p * 188;
                     if (out[o] !== 0x47) continue;
                     const pusi = !!(out[o + 1] & 0x40);
                     const pid = ((out[o + 1] & 0x1f) << 8) | out[o + 2];
                     const afc = (out[o + 3] >>> 4) & 0x03;
-                    if ((afc & 0x01) && pid !== 0 && pid !== 0x1fff) {
-                        const nextCc = (ccByPid[pid] === undefined) ? (out[o + 3] & 0x0f) : ((ccByPid[pid] + 1) & 0x0f);
-                        ccByPid[pid] = nextCc;
-                        out[o + 3] = (out[o + 3] & 0xf0) | nextCc;
+                    if (pid !== 0x1fff) {
+                        if (afc & 0x01) {
+                            const nextCc = (ccByPid[pid] === undefined) ? (out[o + 3] & 0x0f) : ((ccByPid[pid] + 1) & 0x0f);
+                            ccByPid[pid] = nextCc;
+                            out[o + 3] = (out[o + 3] & 0xf0) | nextCc;
+                        } else if (afc === 2 && ccByPid[pid] !== undefined) {
+                            out[o + 3] = (out[o + 3] & 0xf0) | ccByPid[pid];
+                        }
                     }
-                    if (!pusi) continue;
+                    if ((afc === 2 || afc === 3) && out[o + 4] >= 7 && (out[o + 5] & 0x10)) {
+                        const oldPcr = readPcrBase(out, o + 6);
+                        writePcrBase(out, o + 6, oldPcr + tickOffset);
+                    }
+                    if (!pusi || !(afc & 0x01)) continue;
                     let pay = o + 4;
                     if (afc === 3) pay += 1 + out[o + 4];
                     if (pay + 14 <= o + 188 && out[pay] === 0 && out[pay + 1] === 0 && out[pay + 2] === 1) {
@@ -1379,7 +2056,7 @@
             return (((arr[pos] << 24) | (arr[pos + 1] << 16) | (arr[pos + 2] << 8) | arr[pos + 3]) >>> 0);
         }
 
-        function cloneAndAdvanceFmp4(lastValidSegment, customRepeatCount) {
+        function cloneAndAdvanceFmp4(lastValidSegment, customRepeatCount, initTrackMetaOrBuf, epochBaseSec = 0) {
             if (!lastValidSegment || !lastValidSegment.buffer) {
                 return null;
             }
@@ -1388,6 +2065,20 @@
                 const repeatCount = (typeof customRepeatCount === 'number')
                     ? customRepeatCount
                     : (lastValidSegment.isNeutral ? (++neutralFmp4RepeatCounter) : (++fmp4RepeatCounter));
+                const safeEpochBaseSec = (typeof epochBaseSec === 'number' && Number.isFinite(epochBaseSec) && epochBaseSec > 0)
+                    ? epochBaseSec
+                    : 0;
+
+                let initTrackMeta = null;
+                if (initTrackMetaOrBuf) {
+                    if (initTrackMetaOrBuf.trexDurByTrack || initTrackMetaOrBuf.timescaleByTrack) {
+                        initTrackMeta = initTrackMetaOrBuf;
+                    } else if (ArrayBuffer.isView(initTrackMetaOrBuf)) {
+                        initTrackMeta = parseInitTrackMeta(new Uint8Array(initTrackMetaOrBuf.buffer, initTrackMetaOrBuf.byteOffset, initTrackMetaOrBuf.byteLength));
+                    } else if (initTrackMetaOrBuf && typeof initTrackMetaOrBuf.byteLength === 'number') {
+                        initTrackMeta = parseInitTrackMeta(new Uint8Array(initTrackMetaOrBuf));
+                    }
+                }
 
                 const readU32 = readUint32BE;
                 const writeU32 = (arr, pos, val) => {
@@ -1397,120 +2088,41 @@
                     arr[pos + 3] = val & 0xff;
                 };
 
-                function advanceBufferByStep(baseU8, step) {
+                function advanceBufferByStep(baseU8, step, baseSec) {
                     const u8 = new Uint8Array(baseU8.length);
                     u8.set(baseU8);
-                    if (step <= 0) return u8;
+                    if (step <= 0 && !(baseSec > 0)) return u8;
 
-                    const durationByTrack = Object.create(null);
-                    const trafEntries = [];
-                    const mfhdPositions = [];
-                    let moofCount = 0;
+                    const analysis = analyzeFmp4Segment(u8, initTrackMeta);
+                    const { moofCount, mfhdPositions, trafEntries, resolvedDurationByTrack } = analysis;
 
-                    // Pass 1: accumulate total duration per track_ID across ALL moof boxes in the segment
-                    // (Real Twitch CMAF segments contain ~60 chunked moof+mdat pairs totaling 2.0s.)
-                    let offset = 0;
-                    while (offset + 8 <= u8.length) {
-                        const boxSize = readU32(u8, offset);
-                        const boxType = String.fromCharCode(u8[offset + 4], u8[offset + 5], u8[offset + 6], u8[offset + 7]);
-                        if (boxSize < 8 || offset + boxSize > u8.length) break;
-
-                        if (boxType === 'moof') {
-                            moofCount++;
-                            const moofEnd = offset + boxSize;
-                            let inner = offset + 8;
-                            while (inner + 8 <= moofEnd) {
-                                const subSize = readU32(u8, inner);
-                                const subType = String.fromCharCode(u8[inner + 4], u8[inner + 5], u8[inner + 6], u8[inner + 7]);
-                                if (subSize < 8 || inner + subSize > moofEnd) break;
-
-                                if (subType === 'mfhd' && inner + 16 <= moofEnd) {
-                                    mfhdPositions.push(inner + 12);
-                                } else if (subType === 'traf') {
-                                    const trafEnd = inner + subSize;
-                                    let trackId = 0;
-                                    let trackDuration = 0;
-                                    let defaultSampleDuration = 0;
-                                    let trunSampleCount = 0;
-                                    let tfdtOffset = -1;
-                                    let tfdtVersion = 0;
-
-                                    let scanPos = inner + 8;
-                                    while (scanPos + 8 <= trafEnd) {
-                                        const leafSize = readU32(u8, scanPos);
-                                        const leafType = String.fromCharCode(u8[scanPos + 4], u8[scanPos + 5], u8[scanPos + 6], u8[scanPos + 7]);
-                                        if (leafSize < 8 || scanPos + leafSize > trafEnd) break;
-
-                                        if (leafType === 'tfdt') {
-                                            tfdtOffset = scanPos;
-                                            tfdtVersion = u8[scanPos + 8];
-                                        } else if (leafType === 'trun' && scanPos + 16 <= trafEnd) {
-                                            const trunFlags = ((u8[scanPos + 9] << 16) | (u8[scanPos + 10] << 8) | u8[scanPos + 11]) >>> 0;
-                                            const sampleCount = readU32(u8, scanPos + 12);
-                                            trunSampleCount += sampleCount;
-                                            let entryOffset = scanPos + 16;
-                                            if (trunFlags & 0x000001) entryOffset += 4;
-                                            if (trunFlags & 0x000004) entryOffset += 4;
-
-                                            const hasDuration = Boolean(trunFlags & 0x000100);
-                                            const hasSize = Boolean(trunFlags & 0x000200);
-                                            const hasFlags = Boolean(trunFlags & 0x000400);
-                                            const hasCts = Boolean(trunFlags & 0x000800);
-                                            const sampleEntrySize = (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCts ? 4 : 0);
-
-                                            if (hasDuration && sampleEntrySize > 0) {
-                                                for (let s = 0; s < sampleCount; s++) {
-                                                    const sPos = entryOffset + (s * sampleEntrySize);
-                                                    if (sPos + 4 <= scanPos + leafSize) {
-                                                        trackDuration += readU32(u8, sPos);
-                                                    }
-                                                }
-                                            }
-                                        } else if (leafType === 'tfhd' && scanPos + 16 <= trafEnd) {
-                                            const tfhdFlags = ((u8[scanPos + 9] << 16) | (u8[scanPos + 10] << 8) | u8[scanPos + 11]) >>> 0;
-                                            trackId = readU32(u8, scanPos + 12);
-                                            let optPos = scanPos + 16;
-                                            if (tfhdFlags & 0x000001) optPos += 8;
-                                            if (tfhdFlags & 0x000002) optPos += 4;
-                                            if ((tfhdFlags & 0x000008) && optPos + 4 <= scanPos + leafSize) {
-                                                const defaultDur = readU32(u8, optPos);
-                                                if (defaultDur > 0) {
-                                                    defaultSampleDuration = defaultDur;
-                                                }
-                                            }
-                                        }
-                                        scanPos += leafSize;
-                                    }
-
-                                    if (trackDuration === 0 && defaultSampleDuration > 0) {
-                                        trackDuration = defaultSampleDuration * (trunSampleCount > 0 ? trunSampleCount : 60);
-                                    }
-                                    durationByTrack[trackId] = (durationByTrack[trackId] || 0) + trackDuration;
-                                    trafEntries.push({ trackId, tfdtOffset, tfdtVersion, trafEnd });
-                                }
-                                inner += subSize;
-                            }
+                    // Pass 2: advance mfhd sequence_number and each traf's tfdt by epoch base + total track segment duration
+                    if (step > 0) {
+                        for (let i = 0; i < mfhdPositions.length; i++) {
+                            const pos = mfhdPositions[i];
+                            writeU32(u8, pos, (readU32(u8, pos) + moofCount * step) >>> 0);
                         }
-                        offset += boxSize;
                     }
-
-                    // Pass 2: advance mfhd sequence_number and each traf's tfdt by total track segment duration
-                    for (let i = 0; i < mfhdPositions.length; i++) {
-                        const pos = mfhdPositions[i];
-                        writeU32(u8, pos, (readU32(u8, pos) + moofCount * step) >>> 0);
-                    }
+                    const stepBig = BigInt(Math.max(0, step));
                     for (let i = 0; i < trafEntries.length; i++) {
                         const entry = trafEntries[i];
                         if (entry.tfdtOffset === -1) continue;
-                        const totalDur = durationByTrack[entry.trackId] || 0;
-                        const advanceDelta = (totalDur > 0 ? totalDur : 20000000) * step;
+                        const totalDurBig = resolvedDurationByTrack[entry.trackId] || 180000n;
+                        const trackTimescale = (initTrackMeta && initTrackMeta.timescaleByTrack && initTrackMeta.timescaleByTrack[entry.trackId] > 0)
+                            ? initTrackMeta.timescaleByTrack[entry.trackId]
+                            : 0;
+                        const epochTicksBig = (baseSec > 0 && trackTimescale > 0)
+                            ? BigInt(Math.round(baseSec * trackTimescale))
+                            : 0n;
+                        const advanceDeltaBig = epochTicksBig + totalDurBig * stepBig;
+                        if (advanceDeltaBig === 0n) continue;
                         if (entry.tfdtVersion === 0 && entry.tfdtOffset + 16 <= entry.trafEnd) {
-                            const origTime = readU32(u8, entry.tfdtOffset + 12);
-                            writeU32(u8, entry.tfdtOffset + 12, (origTime + advanceDelta) >>> 0);
+                            const origTime = BigInt(readU32(u8, entry.tfdtOffset + 12));
+                            writeU32(u8, entry.tfdtOffset + 12, Number((origTime + advanceDeltaBig) & 0xffffffffn));
                         } else if (entry.tfdtVersion === 1 && entry.tfdtOffset + 20 <= entry.trafEnd) {
                             const hi = readU32(u8, entry.tfdtOffset + 12);
                             const lo = readU32(u8, entry.tfdtOffset + 16);
-                            const newTimeBig = ((BigInt(hi) << 32n) | BigInt(lo)) + BigInt(advanceDelta);
+                            const newTimeBig = ((BigInt(hi) << 32n) | BigInt(lo)) + advanceDeltaBig;
                             writeU32(u8, entry.tfdtOffset + 12, Number((newTimeBig >> 32n) & 0xffffffffn));
                             writeU32(u8, entry.tfdtOffset + 16, Number(newTimeBig & 0xffffffffn));
                         }
@@ -1523,13 +2135,13 @@
                     const subCount = 4;
                     const out = new Uint8Array(srcU8.length * subCount);
                     for (let s = 0; s < subCount; s++) {
-                        const sub = advanceBufferByStep(srcU8, repeatCount * subCount + s);
+                        const sub = advanceBufferByStep(srcU8, repeatCount * subCount + s, safeEpochBaseSec);
                         out.set(sub, s * srcU8.length);
                     }
                     return out;
                 }
 
-                return advanceBufferByStep(srcU8, repeatCount);
+                return advanceBufferByStep(srcU8, repeatCount, safeEpochBaseSec);
             } catch (err) {
                 return (lastValidSegment.buffer ? new Uint8Array(lastValidSegment.buffer) : null);
             }
@@ -1621,15 +2233,267 @@
             }
         }
 
+        function parseInitTrackMeta(initU8) {
+            const trexDurByTrack = Object.create(null);
+            const timescaleByTrack = Object.create(null);
+            if (!initU8 || initU8.length < 16) return { trexDurByTrack, timescaleByTrack };
+            const readBoxType = (arr, pos) => String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2], arr[pos + 3]);
+            const walkBoxes = (start, end, cb) => {
+                let pos = start;
+                while (pos + 8 <= end) {
+                    let size = readUint32BE(initU8, pos);
+                    const type = readBoxType(initU8, pos + 4);
+                    let headerLen = 8;
+                    if (size === 0) {
+                        size = end - pos;
+                    } else if (size === 1) {
+                        if (pos + 16 > end) break;
+                        const hi = readUint32BE(initU8, pos + 8);
+                        const lo = readUint32BE(initU8, pos + 12);
+                        size = hi * 4294967296 + lo;
+                        headerLen = 16;
+                    }
+                    if (size < headerLen || pos + size > end) break;
+                    cb(type, pos, pos + headerLen, pos + size);
+                    pos += size;
+                }
+            };
+            walkBoxes(0, initU8.length, (type, _boxStart, bodyStart, boxEnd) => {
+                if (type !== 'moov') return;
+                walkBoxes(bodyStart, boxEnd, (moovChildType, _cs, childBody, childEnd) => {
+                    if (moovChildType === 'mvex') {
+                        walkBoxes(childBody, childEnd, (mvexType, trexStart, _tb, trexEnd) => {
+                            if (mvexType === 'trex' && trexStart + 24 <= trexEnd) {
+                                const tid = readUint32BE(initU8, trexStart + 12);
+                                const defDur = readUint32BE(initU8, trexStart + 20);
+                                if (tid > 0 && defDur > 0) {
+                                    trexDurByTrack[tid] = defDur;
+                                }
+                            }
+                        });
+                    } else if (moovChildType === 'trak') {
+                        let trackId = 0;
+                        let timescale = 0;
+                        walkBoxes(childBody, childEnd, (trakChildType, tcStart, tcBody, tcEnd) => {
+                            if (trakChildType === 'tkhd' && tcStart + 12 <= tcEnd) {
+                                const ver = initU8[tcStart + 8];
+                                const tidOff = ver === 1 ? tcStart + 28 : tcStart + 20;
+                                if (tidOff + 4 <= tcEnd) trackId = readUint32BE(initU8, tidOff);
+                            } else if (trakChildType === 'mdia') {
+                                walkBoxes(tcBody, tcEnd, (mdiaChildType, mcStart, _mb, mcEnd) => {
+                                    if (mdiaChildType === 'mdhd' && mcStart + 12 <= mcEnd) {
+                                        const ver = initU8[mcStart + 8];
+                                        const tsOff = ver === 1 ? mcStart + 28 : mcStart + 20;
+                                        if (tsOff + 4 <= mcEnd) timescale = readUint32BE(initU8, tsOff);
+                                    }
+                                });
+                            }
+                        });
+                        if (trackId > 0 && timescale > 0) {
+                            timescaleByTrack[trackId] = timescale;
+                        }
+                    }
+                });
+            });
+            return { trexDurByTrack, timescaleByTrack };
+        }
+
+        function analyzeFmp4Segment(u8, initTrackMeta) {
+            const accByTrack = Object.create(null);
+            const trafEntries = [];
+            const mfhdPositions = [];
+            let moofCount = 0;
+
+            let offset = 0;
+            while (offset + 8 <= u8.length) {
+                let boxSize = readUint32BE(u8, offset);
+                const boxType = String.fromCharCode(u8[offset + 4], u8[offset + 5], u8[offset + 6], u8[offset + 7]);
+                let headerLen = 8;
+                if (boxSize === 0) {
+                    boxSize = u8.length - offset;
+                } else if (boxSize === 1) {
+                    if (offset + 16 > u8.length) break;
+                    const hi = readUint32BE(u8, offset + 8);
+                    const lo = readUint32BE(u8, offset + 12);
+                    boxSize = hi * 4294967296 + lo;
+                    headerLen = 16;
+                }
+                if (boxSize < headerLen || offset + boxSize > u8.length) break;
+
+                if (boxType === 'moof') {
+                    moofCount++;
+                    const moofEnd = offset + boxSize;
+                    let inner = offset + headerLen;
+                    while (inner + 8 <= moofEnd) {
+                        const subSize = readUint32BE(u8, inner);
+                        const subType = String.fromCharCode(u8[inner + 4], u8[inner + 5], u8[inner + 6], u8[inner + 7]);
+                        if (subSize < 8 || inner + subSize > moofEnd) break;
+
+                        if (subType === 'mfhd' && inner + 16 <= moofEnd) {
+                            mfhdPositions.push(inner + 12);
+                        } else if (subType === 'traf') {
+                            const trafEnd = inner + subSize;
+                            let trackId = 0;
+                            let trackDuration = 0n;
+                            let defaultSampleDuration = 0;
+                            let trunSampleCount = 0;
+                            let tfdtOffset = -1;
+                            let tfdtVersion = 0;
+                            let tfdtValue = null;
+
+                            let scanPos = inner + 8;
+                            while (scanPos + 8 <= trafEnd) {
+                                const leafSize = readUint32BE(u8, scanPos);
+                                const leafType = String.fromCharCode(u8[scanPos + 4], u8[scanPos + 5], u8[scanPos + 6], u8[scanPos + 7]);
+                                if (leafSize < 8 || scanPos + leafSize > trafEnd) break;
+
+                                if (leafType === 'tfdt') {
+                                    tfdtOffset = scanPos;
+                                    tfdtVersion = u8[scanPos + 8];
+                                    if (tfdtVersion === 0 && scanPos + 16 <= trafEnd) {
+                                        tfdtValue = BigInt(readUint32BE(u8, scanPos + 12));
+                                    } else if (tfdtVersion === 1 && scanPos + 20 <= trafEnd) {
+                                        const hi = readUint32BE(u8, scanPos + 12);
+                                        const lo = readUint32BE(u8, scanPos + 16);
+                                        tfdtValue = (BigInt(hi) << 32n) | BigInt(lo);
+                                    }
+                                } else if (leafType === 'trun' && scanPos + 16 <= trafEnd) {
+                                    const trunFlags = ((u8[scanPos + 9] << 16) | (u8[scanPos + 10] << 8) | u8[scanPos + 11]) >>> 0;
+                                    const sampleCount = readUint32BE(u8, scanPos + 12);
+                                    trunSampleCount += sampleCount;
+                                    let entryOffset = scanPos + 16;
+                                    if (trunFlags & 0x000001) entryOffset += 4;
+                                    if (trunFlags & 0x000004) entryOffset += 4;
+
+                                    const hasDuration = Boolean(trunFlags & 0x000100);
+                                    const hasSize = Boolean(trunFlags & 0x000200);
+                                    const hasFlags = Boolean(trunFlags & 0x000400);
+                                    const hasCts = Boolean(trunFlags & 0x000800);
+                                    const sampleEntrySize = (hasDuration ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCts ? 4 : 0);
+
+                                    if (hasDuration && sampleEntrySize > 0) {
+                                        for (let s = 0; s < sampleCount; s++) {
+                                            const sPos = entryOffset + (s * sampleEntrySize);
+                                            if (sPos + 4 <= scanPos + leafSize) {
+                                                trackDuration += BigInt(readUint32BE(u8, sPos));
+                                            }
+                                        }
+                                    }
+                                } else if (leafType === 'tfhd' && scanPos + 16 <= trafEnd) {
+                                    const tfhdFlags = ((u8[scanPos + 9] << 16) | (u8[scanPos + 10] << 8) | u8[scanPos + 11]) >>> 0;
+                                    trackId = readUint32BE(u8, scanPos + 12);
+                                    let optPos = scanPos + 16;
+                                    if (tfhdFlags & 0x000001) optPos += 8;
+                                    if (tfhdFlags & 0x000002) optPos += 4;
+                                    if ((tfhdFlags & 0x000008) && optPos + 4 <= scanPos + leafSize) {
+                                        const defaultDur = readUint32BE(u8, optPos);
+                                        if (defaultDur > 0) {
+                                            defaultSampleDuration = defaultDur;
+                                        }
+                                    }
+                                }
+                                scanPos += leafSize;
+                            }
+
+                            const trexDur = (initTrackMeta && initTrackMeta.trexDurByTrack && initTrackMeta.trexDurByTrack[trackId] > 0)
+                                ? initTrackMeta.trexDurByTrack[trackId]
+                                : 0;
+                            if (trackDuration === 0n && defaultSampleDuration > 0) {
+                                trackDuration = BigInt(defaultSampleDuration) * BigInt(trunSampleCount > 0 ? trunSampleCount : 60);
+                            } else if (trackDuration === 0n && trexDur > 0 && trunSampleCount > 0) {
+                                trackDuration = BigInt(trexDur) * BigInt(trunSampleCount);
+                            }
+                            if (!accByTrack[trackId]) {
+                                accByTrack[trackId] = { explicitDur: 0n, totalSamples: 0, trafCount: 0, explicitTrafCount: 0, tfdtList: [] };
+                            }
+                            accByTrack[trackId].trafCount++;
+                            if (trackDuration > 0n) {
+                                accByTrack[trackId].explicitDur += trackDuration;
+                                accByTrack[trackId].explicitTrafCount++;
+                            }
+                            accByTrack[trackId].totalSamples += trunSampleCount;
+                            if (tfdtValue !== null) {
+                                accByTrack[trackId].tfdtList.push({ tfdt: tfdtValue, samples: trunSampleCount, explicitDur: trackDuration });
+                            }
+                            trafEntries.push({ trackId, tfdtOffset, tfdtVersion, trafEnd });
+                        }
+                        inner += subSize;
+                    }
+                }
+                offset += boxSize;
+            }
+
+            const resolvedDurationByTrack = Object.create(null);
+            const timingByTrack = Object.create(null);
+            for (const tidKey of Object.keys(accByTrack)) {
+                const acc = accByTrack[tidKey];
+                let dur = 0n;
+                let spanDur = 0n;
+                if (acc.tfdtList.length >= 2) {
+                    const first = acc.tfdtList[0];
+                    const last = acc.tfdtList[acc.tfdtList.length - 1];
+                    if (last.tfdt > first.tfdt) {
+                        const span = last.tfdt - first.tfdt;
+                        let lastMoofDur = last.explicitDur || 0n;
+                        if (lastMoofDur <= 0n) {
+                            let prevSamples = 0;
+                            for (let k = 0; k < acc.tfdtList.length - 1; k++) prevSamples += acc.tfdtList[k].samples;
+                            if (prevSamples > 0 && last.samples > 0) {
+                                lastMoofDur = (span * BigInt(last.samples) + BigInt(prevSamples) / 2n) / BigInt(prevSamples);
+                            } else {
+                                const prev = acc.tfdtList[acc.tfdtList.length - 2];
+                                const lastDelta = last.tfdt - prev.tfdt;
+                                lastMoofDur = lastDelta > 0n ? lastDelta : (span / BigInt(acc.tfdtList.length - 1));
+                            }
+                        }
+                        if (lastMoofDur <= 0n) lastMoofDur = 1n;
+                        spanDur = span + lastMoofDur;
+                    }
+                }
+                if (acc.explicitDur > 0n && acc.explicitTrafCount === acc.trafCount) {
+                    dur = acc.explicitDur;
+                } else if (spanDur > 0n) {
+                    dur = spanDur;
+                } else if (acc.explicitDur > 0n) {
+                    dur = acc.explicitDur;
+                } else if (initTrackMeta && initTrackMeta.trexDurByTrack && initTrackMeta.trexDurByTrack[tidKey] > 0 && acc.totalSamples > 0) {
+                    dur = BigInt(initTrackMeta.trexDurByTrack[tidKey]) * BigInt(acc.totalSamples);
+                }
+                if (spanDur > 0n && dur < spanDur) {
+                    dur = spanDur;
+                }
+                if (dur === 0n && initTrackMeta && initTrackMeta.timescaleByTrack && initTrackMeta.timescaleByTrack[tidKey] > 0) {
+                    dur = BigInt(initTrackMeta.timescaleByTrack[tidKey]) * 2n;
+                }
+                if (dur === 0n) {
+                    dur = 180000n;
+                }
+                resolvedDurationByTrack[tidKey] = dur;
+                if (acc.tfdtList.length > 0) {
+                    const firstTfdt = acc.tfdtList[0].tfdt;
+                    timingByTrack[tidKey] = {
+                        firstTfdt,
+                        lastTfdt: acc.tfdtList[acc.tfdtList.length - 1].tfdt,
+                        duration: dur,
+                        endTfdt: firstTfdt + dur
+                    };
+                }
+            }
+            return { moofCount, mfhdPositions, trafEntries, resolvedDurationByTrack, timingByTrack };
+        }
+
+        function extractFmp4TimingSummary(u8, initTrackMeta) {
+            if (!u8 || u8.length < 16) return null;
+            const { timingByTrack } = analyzeFmp4Segment(u8, initTrackMeta);
+            return Object.keys(timingByTrack).length > 0 ? timingByTrack : null;
+        }
+
         function buildNeutralSegmentResponse({ urlStr, urlWithoutQuery, channelName, isTs, isInitSegment, advanceTs, allowInitPassthrough, rawUrl, fetchOptions }) {
             const segCodecs = resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName);
             const profileKey = resolveEffectiveProfile(channelName, segCodecs);
             const contentType = isTs ? 'video/mp2t' : (profileKey === 'aac_only' ? 'audio/mp4' : 'video/mp4');
-            const cacheKey = `${channelName || ''}|${profileKey}`;
             const cachedInit = getCachedInitForProfile(channelName, profileKey);
-            const cachedMedia = lastValidMediaSegmentByKey[cacheKey] || (isProfileCompatible(lastValidMediaSegment, profileKey) && !lastValidMediaSegment.isTs && isSameChannel(lastValidMediaSegment, channelName) ? lastValidMediaSegment : null);
             const hasValidInitForProfile = Boolean(cachedInit && cachedInit.buffer && isSameChannel(cachedInit, channelName));
-            const hasValidMediaForProfile = Boolean(cachedMedia && cachedMedia.buffer && !cachedMedia.isTs && isSameChannel(cachedMedia, channelName));
             const hasQueuedAdMediaSegments = (typeof AdSegmentCache !== 'undefined' && AdSegmentCache.size > 0);
             const neutralProfile = getNeutralCmafProfile(profileKey);
 
@@ -1658,11 +2522,16 @@
 
             if (isTs) {
                 notifyNeutralMediaState(true, channelName);
-                const bytes = advanceTs ? cloneAndAdvanceTs(neutralTsBytes, neutralTsRepeatCounter++) : neutralTsBytes;
+                if (advanceTs && neutralTsRepeatCounter === 0) {
+                    neutralTsCcByPid = Object.create(null);
+                }
+                const bytes = advanceTs ? cloneAndAdvanceTs(neutralTsBytes, neutralTsRepeatCounter++, neutralTsCcByPid) : neutralTsBytes;
                 return Promise.resolve(makeResp(bytes));
             }
             if (isInitSegment) {
-                if (hasValidInitForProfile && (hasValidMediaForProfile || !hasQueuedAdMediaSegments)) {
+                // Only serve cached live init when no ad media segments are queued (e.g. live init recovery).
+                // When ad media segments are queued, always pair with zero-drift neutral init.
+                if (hasValidInitForProfile && !hasQueuedAdMediaSegments) {
                     markRealInitServed(channelName, profileKey);
                     return Promise.resolve(makeResp(new Uint8Array(cachedInit.buffer)));
                 }
@@ -1690,29 +2559,31 @@
                 markNeutralInitServed(channelName, profileKey);
                 return Promise.resolve(makeResp(neutralProfile.initBytes));
             }
+            // Never loop real streamer cachedMedia audio+video ("disque raye"); always serve zero-drift silent neutral CMAF,
+            // epoch-rebased to lastLivePresentationSec so mid-stream neutral appends contiguously at live timestampOffset.
             const neutralInitActive = isNeutralInitActive(channelName, profileKey);
-            if (hasValidMediaForProfile && (!neutralInitActive || hasValidInitForProfile)) {
-                notifyNeutralMediaState(true, channelName);
-                const nextLiveRepeat = (fmp4RepeatCounterByKey[cacheKey] || 0) + 1;
-                fmp4RepeatCounterByKey[cacheKey] = nextLiveRepeat;
-                fmp4RepeatCounter = nextLiveRepeat;
-                const advancedLive = cloneAndAdvanceFmp4(cachedMedia, nextLiveRepeat);
-                if (neutralInitActive && hasValidInitForProfile && advancedLive) {
-                    markRealInitServed(channelName, profileKey);
-                    return Promise.resolve(makeResp(concatUint8Arrays(new Uint8Array(cachedInit.buffer), advancedLive)));
-                }
-                return Promise.resolve(makeResp(advancedLive));
-            }
+            bumpLiveFillerSeq(channelName, profileKey);
             notifyNeutralMediaState(true, channelName);
-            const nextNeutralRepeat = neutralFmp4RepeatCounterByKey[cacheKey] || 0;
-            neutralFmp4RepeatCounterByKey[cacheKey] = nextNeutralRepeat + 1;
+            const nextNeutralRepeat = getAliasMax(neutralFmp4RepeatCounterByKey, channelName, profileKey, 0);
+            let baseEpochSec = 0;
+            if (nextNeutralRepeat === 0) {
+                baseEpochSec = (channelName && lastLivePresentationSecByChannel[channelName] > 0)
+                    ? lastLivePresentationSecByChannel[channelName]
+                    : 0;
+                setAliasValue(neutralBaseEpochSecByKey, channelName, profileKey, baseEpochSec);
+            } else {
+                baseEpochSec = getAliasMax(neutralBaseEpochSecByKey, channelName, profileKey, 0);
+            }
+            setAliasValue(neutralFmp4RepeatCounterByKey, channelName, profileKey, nextNeutralRepeat + 1);
             neutralFmp4RepeatCounter = nextNeutralRepeat + 1;
+            const neutralSegDurSec = neutralProfile.isLegacyHalfSec ? 2.0 : 1.92;
+            setAliasValue(neutralLastEndSecByKey, channelName, profileKey, baseEpochSec + (nextNeutralRepeat + 1) * neutralSegDurSec);
             const advancedNeutral = cloneAndAdvanceFmp4({
                 buffer: neutralProfile.mediaBytes.buffer.slice(neutralProfile.mediaBytes.byteOffset, neutralProfile.mediaBytes.byteOffset + neutralProfile.mediaBytes.byteLength),
                 isNeutral: true,
                 isLegacyHalfSec: neutralProfile.isLegacyHalfSec
-            }, nextNeutralRepeat);
-            const needsNeutralInitPrefix = Boolean(hasValidInitForProfile || hasRealInitForProfile(channelName, profileKey));
+            }, nextNeutralRepeat, neutralProfile.trackMeta, baseEpochSec);
+            const needsNeutralInitPrefix = Boolean(!neutralInitActive && (hasValidInitForProfile || hasRealInitForProfile(channelName, profileKey)));
             if (needsNeutralInitPrefix && advancedNeutral && neutralProfile.initBytes) {
                 markNeutralInitServed(channelName, profileKey);
                 return Promise.resolve(makeResp(concatUint8Arrays(neutralProfile.initBytes, advancedNeutral)));
@@ -1761,6 +2632,7 @@
             const variants = [];
             const trailingLines = [];
             const mediaByVideoGroup = new Map();
+            const mediaNameByVideoGroup = new Map();
             let maxHeight = 0;
             let seenStreamOrMedia = false;
 
@@ -1772,6 +2644,7 @@
                     const attrs = parseAttributes(line.slice('#EXT-X-MEDIA:'.length));
                     if (attrs.TYPE === 'VIDEO' && attrs['GROUP-ID']) {
                         mediaByVideoGroup.set(attrs['GROUP-ID'], line);
+                        if (attrs['NAME']) mediaNameByVideoGroup.set(attrs['GROUP-ID'], attrs['NAME']);
                     } else {
                         trailingLines.push(line);
                     }
@@ -1787,7 +2660,8 @@
                     i = nextIdx;
 
                     const blockLines = [];
-                    const videoGroup = attrs['VIDEO'];
+                    const videoGroup = attrs['VIDEO'] || '';
+                    const mediaName = videoGroup ? (mediaNameByVideoGroup.get(videoGroup) || '') : '';
                     if (videoGroup && mediaByVideoGroup.has(videoGroup)) {
                         blockLines.push(mediaByVideoGroup.get(videoGroup));
                         mediaByVideoGroup.delete(videoGroup);
@@ -1799,7 +2673,7 @@
                     if (height > maxHeight) maxHeight = height;
                     const codecs = attrs['CODECS'] || '';
                     const stableId = attrs['STABLE-VARIANT-ID'] || attrs['IVS-NAME'] || videoGroup || '';
-                    variants.push({ lines: blockLines, height, resolution, codecs, stableId, url: urlLine });
+                    variants.push({ lines: blockLines, height, resolution, codecs, stableId, videoGroup, mediaName, url: urlLine });
                     continue;
                 }
                 if (!seenStreamOrMedia) {
@@ -1836,6 +2710,91 @@
                    /DATA-ID="CHANNEL-METADATA",VALUE="[^"]*multitrack_video/i.test(anonMasterText);
         }
 
+        function decodeBase64Utf8(b64Str) {
+            try {
+                if (typeof atob === 'function') {
+                    const bin = atob(b64Str);
+                    if (typeof TextDecoder === 'function') {
+                        const bytes = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
+                        return new TextDecoder().decode(bytes);
+                    }
+                    return bin;
+                }
+                if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+                    return Buffer.from(b64Str, 'base64').toString('utf8');
+                }
+            } catch {}
+            return null;
+        }
+
+        function encodeBase64Utf8(str) {
+            try {
+                if (typeof btoa === 'function') {
+                    if (typeof TextEncoder === 'function') {
+                        const bytes = new TextEncoder().encode(str);
+                        let bin = '';
+                        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                        return btoa(bin);
+                    }
+                    return btoa(str);
+                }
+                if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+                    return Buffer.from(str, 'utf8').toString('base64');
+                }
+            } catch {}
+            return null;
+        }
+
+        function sanitizeMergedMasterHeaderLines(headerLines, availableVariants) {
+            if (!Array.isArray(headerLines) || headerLines.length === 0) return [];
+            const availableIds = new Set();
+            const availableResolutions = new Set();
+            for (const v of (availableVariants || [])) {
+                if (!v) continue;
+                if (v.stableId) availableIds.add(String(v.stableId).toLowerCase());
+                if (v.videoGroup) availableIds.add(String(v.videoGroup).toLowerCase());
+                if (v.mediaName) availableIds.add(String(v.mediaName).toLowerCase());
+                if (v.resolution) availableResolutions.add(String(v.resolution).toLowerCase());
+            }
+            const out = [];
+            for (const line of headerLines) {
+                if (!line.includes('DATA-ID="com.amazon.ivs.unavailable-media"')) {
+                    out.push(line);
+                    continue;
+                }
+                const valMatch = line.match(/VALUE="([^"]+)"/);
+                if (!valMatch || !valMatch[1]) continue;
+                const decodedStr = decodeBase64Utf8(valMatch[1]);
+                if (!decodedStr) continue;
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(decodedStr);
+                } catch {
+                    continue;
+                }
+                if (!Array.isArray(parsed)) continue;
+                const remaining = parsed.filter(item => {
+                    if (!item || typeof item !== 'object') return false;
+                    const candidates = [
+                        item['STABLE-VARIANT-ID'],
+                        item['IVS_NAME'],
+                        item['IVS-NAME'],
+                        item['NAME']
+                    ].filter(Boolean).map(x => String(x).toLowerCase());
+                    if (candidates.some(id => availableIds.has(id))) return false;
+                    const res = item['RESOLUTION'] ? String(item['RESOLUTION']).toLowerCase() : '';
+                    if (res && availableResolutions.has(res)) return false;
+                    return true;
+                });
+                if (remaining.length === 0) continue;
+                const encoded = encodeBase64Utf8(JSON.stringify(remaining));
+                if (!encoded) continue;
+                out.push(line.replace(/VALUE="[^"]+"/, `VALUE="${encoded}"`));
+            }
+            return out;
+        }
+
         function mergeHighResVariantsIntoMaster(baseMasterText, highResMasterText) {
             const base = parseMasterVariantBlocks(baseMasterText);
             const high = parseMasterVariantBlocks(highResMasterText);
@@ -1844,8 +2803,9 @@
             if (selected.length === 0) {
                 return { merged: false, playlist: baseMasterText, addedCount: 0 };
             }
+            const cleanedHeaderLines = sanitizeMergedMasterHeaderLines(base.headerLines, [...selected, ...base.variants]);
             const playlist = [
-                ...base.headerLines,
+                ...cleanedHeaderLines,
                 ...selected.flatMap(v => v.lines),
                 ...base.variants.flatMap(v => v.lines),
                 ...base.trailingLines
@@ -1986,6 +2946,19 @@
                         let text = await resp.text();
                         if (text && text.includes('#EXT-X-STREAM-INF')) {
                             const profileLabel = (profile.platform === 'web' ? profile.playerType : `${profile.playerType}-${profile.platform}`) + '-anonymous';
+                            const anonBlocks = parseMasterVariantBlocks(text);
+                            const cleanVariantNamesSet = new Set();
+                            for (const v of anonBlocks.variants) {
+                                if (v.height > 0 && v.height <= 1080 && !/hev1|hvc1|av01/i.test(v.codecs || '')) {
+                                    if (v.stableId) cleanVariantNamesSet.add(v.stableId);
+                                    if (v.videoGroup) cleanVariantNamesSet.add(v.videoGroup);
+                                    if (v.mediaName) cleanVariantNamesSet.add(v.mediaName);
+                                }
+                            }
+                            const cleanAnonHint = {
+                                maxHeight: anonBlocks.maxHeight || 1080,
+                                variantNames: Array.from(cleanVariantNamesSet)
+                            };
                             let finalRecoveredUrl = cleanUrl;
                             let highResProfile = null;
                             if (shouldFetchHighResMaster(text, origUsherUrl, origTok)) {
@@ -1994,7 +2967,7 @@
                                     const merged = mergeHighResVariantsIntoMaster(text, highRes.text);
                                     if (merged.merged) {
                                         text = merged.playlist;
-                                        finalRecoveredUrl = highRes.url || cleanUrl;
+                                        finalRecoveredUrl = (highRes.url && highRes.profile !== 'site-native') ? highRes.url : cleanUrl;
                                         highResProfile = highRes.profile || null;
                                         if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
                                             self.postMessage({ key: 'AdBlockDiagnostic', event: 'proactive-highres-merged', channel: cleanCh, profile: highResProfile });
@@ -2014,7 +2987,8 @@
                                 isRecovered: false,
                                 recoveredUrl: finalRecoveredUrl,
                                 proactiveProfile: profileLabel,
-                                proactiveHighResProfile: highResProfile
+                                proactiveHighResProfile: highResProfile,
+                                cleanAnonHint: highResProfile ? cleanAnonHint : null
                             };
                         }
                     }
@@ -2030,6 +3004,139 @@
                 }
             }
             return null;
+        }
+
+        function resolvePlaylistVariantScope(plUrlStr, plUrlNoQ, chName) {
+            let variantInfo = null;
+            const lookupFromSi = (si) => {
+                if (!si || !si.Urls) return null;
+                if (si.Urls[plUrlStr]) return si.Urls[plUrlStr];
+                if (si.Urls[plUrlNoQ]) return si.Urls[plUrlNoQ];
+                for (const k of Object.keys(si.Urls)) {
+                    if (k.split('?')[0] === plUrlNoQ) return si.Urls[k];
+                }
+                return null;
+            };
+            if (typeof StreamInfosByUrl !== 'undefined' && StreamInfosByUrl) {
+                variantInfo = lookupFromSi(StreamInfosByUrl[plUrlStr] || StreamInfosByUrl[plUrlNoQ]);
+            }
+            if (!variantInfo && chName && typeof StreamInfos !== 'undefined' && StreamInfos && StreamInfos[chName]) {
+                variantInfo = lookupFromSi(StreamInfos[chName]);
+            }
+            let codecProfile = selectNeutralMp4Profile(variantInfo?.Codecs || '');
+            let resolution = variantInfo?.Resolution || '';
+            if (plUrlStr && plUrlStr.includes('shield_variant=')) {
+                const m = plUrlStr.match(/shield_variant=([^&]+)/);
+                if (codecProfile === 'default') codecProfile = 'avc_aac';
+                if (!resolution && m && m[1]) resolution = m[1];
+            }
+            return { codecProfile, resolution, hasKnownVariant: Boolean(variantInfo) };
+        }
+
+        function cacheValidMediaPlaylist(plUrlStr, plUrlNoQ, chName, playlistText) {
+            if (!playlistText || !playlistText.includes('#EXTINF:')) return;
+            lastValidPlaylistByUrl[plUrlStr] = playlistText;
+            lastValidPlaylistByUrl[plUrlNoQ] = playlistText;
+            const scope = resolvePlaylistVariantScope(plUrlStr, plUrlNoQ, chName);
+            if (chName) {
+                if (scope.resolution) {
+                    lastValidPlaylistByUrl[`__scoped__|${chName}|${scope.codecProfile}|${scope.resolution}`] = playlistText;
+                }
+                lastValidPlaylistByUrl[`__scoped__|${chName}|${scope.codecProfile}`] = playlistText;
+            }
+            if (!chName && scope.codecProfile === 'default') {
+                lastValidPlaylistByUrl['__global_default_media_playlist__'] = playlistText;
+            }
+            const cacheKeys = Object.keys(lastValidPlaylistByUrl);
+            if (cacheKeys.length > 80) {
+                let excess = cacheKeys.length - 80;
+                for (let i = 0; i < cacheKeys.length && excess > 0; i++) {
+                    const k = cacheKeys[i];
+                    if (k === plUrlStr || k === plUrlNoQ || k.startsWith('__scoped__|') || k === '__global_default_media_playlist__') continue;
+                    delete lastValidPlaylistByUrl[k];
+                    excess--;
+                }
+            }
+        }
+
+        function getCachedMediaPlaylistFallback(plUrlStr, plUrlNoQ, chName) {
+            const direct = lastValidPlaylistByUrl[plUrlStr] || lastValidPlaylistByUrl[plUrlNoQ];
+            if (direct && direct.includes('#EXTINF:')) return direct;
+            const scope = resolvePlaylistVariantScope(plUrlStr, plUrlNoQ, chName);
+            if (chName) {
+                if (scope.resolution) {
+                    const exactScoped = lastValidPlaylistByUrl[`__scoped__|${chName}|${scope.codecProfile}|${scope.resolution}`];
+                    if (exactScoped && exactScoped.includes('#EXTINF:')) return exactScoped;
+                }
+                const profileScoped = lastValidPlaylistByUrl[`__scoped__|${chName}|${scope.codecProfile}`];
+                if (profileScoped && profileScoped.includes('#EXTINF:')) return profileScoped;
+                if (plUrlStr && plUrlStr.includes('shield_variant=')) {
+                    const defaultScoped = lastValidPlaylistByUrl[`__scoped__|${chName}|default`];
+                    if (defaultScoped && defaultScoped.includes('#EXTINF:')) return defaultScoped;
+                }
+                return null;
+            }
+            if (scope.codecProfile === 'default') {
+                const globalDefault = lastValidPlaylistByUrl['__global_default_media_playlist__'];
+                if (globalDefault && globalDefault.includes('#EXTINF:')) return globalDefault;
+            }
+            return null;
+        }
+
+        async function processAndRespondMediaM3u8(targetUrlStr, targetUrlNoQ, targetChannelName, response, abortSignal) {
+            let originalPlaylist = '';
+            try {
+                originalPlaylist = await response.text();
+                if (originalPlaylist.includes('#EXT-X-STREAM-INF')) {
+                    const fallbackStreamInfo = {
+                        Urls: {},
+                        ResolutionList: [],
+                        NumStrippedAdSegments: 0,
+                        IsStrippingAdSegments: false,
+                        IsShowingAd: false,
+                        RequestedAds: new Set(),
+                        ActiveBackupPlayerType: null,
+                        hasStartedLive: false,
+                        prerollOnlyPollCount: 0,
+                        isBaseToken: (typeof AuthorizationHeader === 'undefined' || !AuthorizationHeader)
+                    };
+                    parseMasterPlaylistVariants(originalPlaylist, targetUrlStr, fallbackStreamInfo);
+                    return new Response(originalPlaylist, {
+                        status: 200,
+                        statusText: 'OK',
+                        headers: cleanResponseHeaders(response.headers, 'application/vnd.apple.mpegurl')
+                    });
+                }
+                const processedPlaylist = (typeof processM3U8 === 'function')
+                    ? await processM3U8(targetUrlStr, originalPlaylist, realFetch)
+                    : originalPlaylist;
+                cacheValidMediaPlaylist(targetUrlStr, targetUrlNoQ, targetChannelName, processedPlaylist);
+                return new Response(processedPlaylist, {
+                    status: 200,
+                    statusText: 'OK',
+                    headers: cleanResponseHeaders(response.headers, 'application/vnd.apple.mpegurl')
+                });
+            } catch (err) {
+                if (err?.name === 'AbortError' || abortSignal?.aborted) {
+                    throw err;
+                }
+                safeError('[TwitchAdBlocker] Playlist processing failed (recovering safely):', err);
+                let fallbackPlaylist = originalPlaylist || getCachedMediaPlaylistFallback(targetUrlStr, targetUrlNoQ, targetChannelName);
+                try {
+                    if (fallbackPlaylist && typeof stripAdSegments === 'function' && AdBlockEnabled) {
+                        fallbackPlaylist = stripAdSegments(fallbackPlaylist, false, null, targetUrlStr);
+                    }
+                } catch (stripErr) {}
+                if (fallbackPlaylist && fallbackPlaylist.includes('#EXTINF:')) {
+                    cacheValidMediaPlaylist(targetUrlStr, targetUrlNoQ, targetChannelName, fallbackPlaylist);
+                    return new Response(fallbackPlaylist, {
+                        status: 200,
+                        statusText: 'OK',
+                        headers: cleanResponseHeaders(response ? response.headers : null, 'application/vnd.apple.mpegurl')
+                    });
+                }
+                return response;
+            }
         }
 
         fetch = async function (url, options) {
@@ -2070,6 +3177,7 @@
                     fmp4RepeatCounter = 0;
                     neutralFmp4RepeatCounter = 0;
                     neutralTsRepeatCounter = 0;
+                    neutralTsCcByPid = Object.create(null);
                 }
                 activeWorkerChannel = channelName;
                 if (typeof ActiveWorkerChannel !== 'undefined') ActiveWorkerChannel = channelName;
@@ -2161,7 +3269,7 @@
             }
 
             // Master Playlist processing (Usher)
-            if (urlStr.includes('/channel/hls/') && !urlStr.includes('picture-by-picture')) {
+            if (urlStr.includes('/channel/hls/') && !urlStr.includes('picture-by-picture') && !urlStr.includes('shield_variant=')) {
                 V2API = urlStr.includes('/api/v2/');
                 let channelName = '';
                 let parsedUrl = null;
@@ -2324,7 +3432,7 @@
                     };
                 };
 
-                return fetchUsherWithFallback(url, options).then(async function ({ response, isRecovered, isCachedMaster, recoveredUrl, proactiveProfile, proactiveHighResProfile }) {
+                return fetchUsherWithFallback(url, options).then(async function ({ response, isRecovered, isCachedMaster, recoveredUrl, proactiveProfile, proactiveHighResProfile, cleanAnonHint }) {
                     if (response && response.status == 200) {
                         const encodingsM3u8 = await response.text();
                         const existingStreamInfo = channelName ? StreamInfos[channelName] : null;
@@ -2340,6 +3448,7 @@
                             resetChannelMediaCaches(channelName);
                         }
                         if (!isCachedMaster && isNewStreamSession && existingStreamInfo) {
+                            stopHighResCleanPoll();
                             existingStreamInfo.lastRemovedLeadingCount = 0;
                             existingStreamInfo.IsShowingAd = false;
                             existingStreamInfo.IsMidroll = false;
@@ -2347,6 +3456,10 @@
                             existingStreamInfo.allBackupsAdvertisingUntil = 0;
                             existingStreamInfo.proactiveProfile = null;
                             existingStreamInfo.proactiveHighResProfile = null;
+                            existingStreamInfo.cleanAnonHint = null;
+                            existingStreamInfo.highResSwapActive = false;
+                            existingStreamInfo.highResSwapDeclined = false;
+                            existingStreamInfo.highResSwapDeclinedUntil = 0;
                             if (existingStreamInfo.variantStates) existingStreamInfo.variantStates.clear();
                             delete existingStreamInfo._lastMapVariantKey;
                             delete existingStreamInfo._lastNativeMapVariantKey;
@@ -2397,7 +3510,11 @@
                                     ActiveCodecs: preservedCodecs || undefined,
                                     isFmp4: preservedIsFmp4,
                                     proactiveProfile: proactiveProfile || null,
-                                    proactiveHighResProfile: proactiveHighResProfile || null
+                                    proactiveHighResProfile: proactiveHighResProfile || null,
+                                    cleanAnonHint: cleanAnonHint || null,
+                                    highResSwapActive: false,
+                                    highResSwapDeclined: false,
+                                    highResSwapDeclinedUntil: 0
                                 };
                                 parseMasterPlaylistVariants(encodingsM3u8, recoveredUrl || urlStr, streamInfo);
                             } else {
@@ -2407,9 +3524,16 @@
                                 if (proactiveProfile) {
                                     streamInfo.proactiveProfile = proactiveProfile;
                                     streamInfo.proactiveHighResProfile = proactiveHighResProfile || null;
+                                    streamInfo.cleanAnonHint = cleanAnonHint || null;
+                                    streamInfo.highResSwapDeclined = false;
+                                    streamInfo.highResSwapDeclinedUntil = 0;
                                 } else if (isNewStreamSession) {
                                     streamInfo.proactiveProfile = null;
                                     streamInfo.proactiveHighResProfile = null;
+                                    streamInfo.cleanAnonHint = null;
+                                    streamInfo.highResSwapActive = false;
+                                    streamInfo.highResSwapDeclined = false;
+                                    streamInfo.highResSwapDeclinedUntil = 0;
                                 }
                                 parseMasterPlaylistVariants(encodingsM3u8, recoveredUrl || urlStr, streamInfo);
                             }
@@ -2437,7 +3561,7 @@
                     safeError('[TwitchAdBlocker] Master playlist fetch completely failed, shielding 200 OK:', err);
                     const fallbackMaster = (channelName && StreamInfos[channelName] && StreamInfos[channelName].EncodingsM3U8)
                         ? StreamInfos[channelName].EncodingsM3U8
-                        : (lastValidPlaylistByUrl[urlStr] || (channelName && lastValidPlaylistByUrl[channelName]) || createFallbackMasterPlaylist(channelName));
+                        : createFallbackMasterPlaylist(channelName);
                     return new Response(fallbackMaster, {
                         status: 200,
                         statusText: 'OK',
@@ -2447,11 +3571,8 @@
             } else if (urlWithoutQuery.endsWith('m3u8')) {
                 // Shield variant endpoints created by createFallbackMasterPlaylist
                 if (urlStr.includes('shield_variant=')) {
-                    const cached = lastValidPlaylistByUrl[urlStr] ||
-                                   lastValidPlaylistByUrl[urlWithoutQuery] ||
-                                   (channelName && lastValidPlaylistByUrl[channelName]) ||
-                                   lastValidPlaylistByUrl['__global_last_media_playlist__'];
-                    if (cached && cached.includes('#EXTINF:')) {
+                    const cached = getCachedMediaPlaylistFallback(urlStr, urlWithoutQuery, channelName);
+                    if (cached) {
                         return new Response(cached, {
                             status: 200,
                             statusText: 'OK',
@@ -2459,12 +3580,22 @@
                         });
                     }
                     try {
-                        const cleanVariantUrl = urlStr.replace(/[\?&]shield_variant=[^&]*/, '');
+                        let cleanVariantUrl = urlStr.replace(/[\?&]shield_variant=[^&]*/, '');
+                        try {
+                            const parsedClean = new URL(urlStr);
+                            parsedClean.searchParams.delete('shield_variant');
+                            cleanVariantUrl = parsedClean.href;
+                        } catch (urlErr) {}
+                        const cleanVariantNoQ = cleanVariantUrl.split('?')[0];
                         const retryResp = await realFetch(cleanVariantUrl, options);
                         if (retryResp && retryResp.status === 200) {
-                            return retryResp;
+                            return await processAndRespondMediaM3u8(cleanVariantUrl, cleanVariantNoQ, channelName, retryResp, fetchSignal);
                         }
-                    } catch(e) {}
+                    } catch (e) {
+                        if (isFetchAborted(e)) {
+                            throw e;
+                        }
+                    }
                     const fallback = [
                         '#EXTM3U',
                         '#EXT-X-VERSION:3',
@@ -2485,8 +3616,8 @@
                             if (retryResp && retryResp.status === 200) {
                                 response = retryResp;
                             } else {
-                                const cached = lastValidPlaylistByUrl[urlStr] || lastValidPlaylistByUrl[urlWithoutQuery];
-                                if (cached && cached.includes('#EXTINF:')) {
+                                const cached = getCachedMediaPlaylistFallback(urlStr, urlWithoutQuery, channelName);
+                                if (cached) {
                                     return new Response(cached, {
                                         status: 200,
                                         statusText: 'OK',
@@ -2499,8 +3630,8 @@
                             if (isFetchAborted(e)) {
                                 throw e;
                             }
-                            const cached = lastValidPlaylistByUrl[urlStr] || lastValidPlaylistByUrl[urlWithoutQuery];
-                            if (cached && cached.includes('#EXTINF:')) {
+                            const cached = getCachedMediaPlaylistFallback(urlStr, urlWithoutQuery, channelName);
+                            if (cached) {
                                 return new Response(cached, {
                                     status: 200,
                                     statusText: 'OK',
@@ -2510,64 +3641,7 @@
                             return response;
                         }
                     }
-                    let originalPlaylist = '';
-                    try {
-                        originalPlaylist = await response.text();
-                        if (originalPlaylist && originalPlaylist.includes('#EXTINF:')) {
-                            lastValidPlaylistByUrl[urlStr] = originalPlaylist;
-                            lastValidPlaylistByUrl[urlWithoutQuery] = originalPlaylist;
-                            lastValidPlaylistByUrl['__global_last_media_playlist__'] = originalPlaylist;
-                            if (channelName) lastValidPlaylistByUrl[channelName] = originalPlaylist;
-                        }
-                        if (originalPlaylist.includes('#EXT-X-STREAM-INF')) {
-                            const fallbackStreamInfo = {
-                                Urls: {},
-                                ResolutionList: [],
-                                NumStrippedAdSegments: 0,
-                                IsStrippingAdSegments: false,
-                                IsShowingAd: false,
-                                RequestedAds: new Set(),
-                                ActiveBackupPlayerType: null,
-                                hasStartedLive: false,
-                                prerollOnlyPollCount: 0,
-                                isBaseToken: (typeof AuthorizationHeader === 'undefined' || !AuthorizationHeader)
-                            };
-                            parseMasterPlaylistVariants(originalPlaylist, urlStr, fallbackStreamInfo);
-                            return new Response(originalPlaylist, {
-                                status: 200,
-                                statusText: 'OK',
-                                headers: cleanResponseHeaders(response.headers, 'application/vnd.apple.mpegurl')
-                            });
-                        }
-                        const processedPlaylist = await processM3U8(urlStr, originalPlaylist, realFetch);
-                        if (processedPlaylist && processedPlaylist.includes('#EXTINF:')) {
-                            lastValidPlaylistByUrl[urlStr] = processedPlaylist;
-                            lastValidPlaylistByUrl[urlWithoutQuery] = processedPlaylist;
-                            lastValidPlaylistByUrl['__global_last_media_playlist__'] = processedPlaylist;
-                            if (channelName) lastValidPlaylistByUrl[channelName] = processedPlaylist;
-                        }
-                        return new Response(processedPlaylist, {
-                            status: 200,
-                            statusText: 'OK',
-                            headers: cleanResponseHeaders(response.headers, 'application/vnd.apple.mpegurl')
-                        });
-                    } catch (err) {
-                        safeError('[TwitchAdBlocker] Playlist processing failed (recovering safely):', err);
-                        let fallbackPlaylist = originalPlaylist || lastValidPlaylistByUrl[urlStr] || lastValidPlaylistByUrl[urlWithoutQuery];
-                        try {
-                            if (fallbackPlaylist && typeof stripAdSegments === 'function' && AdBlockEnabled) {
-                                fallbackPlaylist = stripAdSegments(fallbackPlaylist, false, null, urlStr);
-                            }
-                        } catch (stripErr) {}
-                        if (fallbackPlaylist && fallbackPlaylist.includes('#EXTINF:')) {
-                            return new Response(fallbackPlaylist, {
-                                status: 200,
-                                statusText: 'OK',
-                                headers: cleanResponseHeaders(response ? response.headers : null, 'application/vnd.apple.mpegurl')
-                            });
-                        }
-                        return response;
-                    }
+                    return await processAndRespondMediaM3u8(urlStr, urlWithoutQuery, channelName, response, fetchSignal);
                 }).catch(async function (err) {
                     if (isFetchAborted(err)) {
                         throw err;
@@ -2576,7 +3650,7 @@
                     try {
                         const retryResp = await realFetch(url, options);
                         if (retryResp && retryResp.status === 200) {
-                            return retryResp;
+                            return await processAndRespondMediaM3u8(urlStr, urlWithoutQuery, channelName, retryResp, fetchSignal);
                         }
                     } catch (retryErr) {
                         if (isFetchAborted(retryErr)) {
@@ -2584,11 +3658,8 @@
                         }
                         safeError('[TwitchAdBlocker] Retry failed for m3u8 playlist, recovering safely:', retryErr);
                     }
-                    const cached = lastValidPlaylistByUrl[urlStr] ||
-                                   lastValidPlaylistByUrl[urlWithoutQuery] ||
-                                   (channelName && lastValidPlaylistByUrl[channelName]) ||
-                                   lastValidPlaylistByUrl['__global_last_media_playlist__'];
-                    if (cached && cached.includes('#EXTINF:')) {
+                    const cached = getCachedMediaPlaylistFallback(urlStr, urlWithoutQuery, channelName);
+                    if (cached) {
                         return new Response(cached, {
                             status: 200,
                             statusText: 'OK',
@@ -2617,12 +3688,31 @@
             );
             const preFetchCodecs = isMediaChunkReq ? resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName) : '';
             const preFetchProfile = isMediaChunkReq ? resolveEffectiveProfile(channelName, preFetchCodecs) : 'default';
+            const preFetchCodecVerified = isMediaChunkReq ? isSegmentCodecVerifiedForProfile(urlStr, urlWithoutQuery, channelName, preFetchProfile) : false;
             const preFetchNeutralSeq = (isMediaChunkReq && !isTsChunkReq) ? getChannelNeutralInitSeq(channelName) : 0;
-            if (isLikelyLiveInitReq) {
+            const preFetchFillerSeq = (isMediaChunkReq && !isTsChunkReq) ? getLiveFillerSeq(channelName, preFetchProfile) : 0;
+            const preFetchInitEpoch = (isMediaChunkReq && !isTsChunkReq) ? getInitEpoch(channelName, preFetchProfile) : 0;
+            if (isLikelyLiveInitReq && preFetchCodecVerified) {
                 hasServedRealInitByKey[`${channelName || ''}|${preFetchProfile}`] = true;
             }
+            let claimedRestoreKey = null;
+            if (isMediaChunkReq && !isTsChunkReq && !isLikelyLiveInitReq && !isAdInCache && !isKnownAdPattern &&
+                preFetchCodecVerified && isNeutralInitActive(channelName, preFetchProfile)) {
+                const candidateRestoreKey = getCanonicalRestoreKey(channelName, preFetchProfile);
+                if (!neutralInitRestoreClaimedByKey[candidateRestoreKey]) {
+                    neutralInitRestoreClaimedByKey[candidateRestoreKey] = true;
+                    claimedRestoreKey = candidateRestoreKey;
+                }
+            }
+            const releaseRestoreClaim = () => {
+                if (claimedRestoreKey) {
+                    delete neutralInitRestoreClaimedByKey[claimedRestoreKey];
+                    claimedRestoreKey = null;
+                }
+            };
             return realFetch(url, options).then(async function (response) {
                 if (response && response.status === 206) {
+                    releaseRestoreClaim();
                     return response;
                 }
                 if (response && response.status === 200) {
@@ -2635,44 +3725,104 @@
                             const cType = (response.headers && typeof response.headers.get === 'function' && response.headers.get('content-type')) || (isTsChunk ? 'video/mp2t' : 'video/mp4');
                             const segCodecs = preFetchCodecs || resolveSegmentCodecs(urlStr, urlWithoutQuery, channelName);
                             const expectedProfile = resolveEffectiveProfile(channelName, segCodecs);
-
-                            if (!isTsChunk && !isInitChunk && isNeutralInitActive(channelName, expectedProfile) && typeof response.arrayBuffer === 'function') {
-                                bodyConsumed = true;
-                                const buf = await response.arrayBuffer();
-                                if (buf && buf.byteLength > 0) {
-                                    const u8 = new Uint8Array(buf);
-                                    const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
-                                    if (hasFtyp && hasMoov && !hasMoof) {
-                                        cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
-                                        return new Response(buf, {
-                                            status: 200,
-                                            statusText: response.statusText || 'OK',
-                                            headers: cleanResponseHeaders(response.headers, cType)
-                                        });
-                                    }
-                                    cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile);
-
-                                    const cachedInit = getCachedInitForProfile(channelName, expectedProfile);
-                                    if (hasFtyp && hasMoov) {
-                                        markRealInitServed(channelName, expectedProfile);
-                                    } else if (cachedInit && cachedInit.buffer) {
-                                        const combined = concatUint8Arrays(new Uint8Array(cachedInit.buffer), u8);
-                                        markRealInitServed(channelName, expectedProfile);
-                                        return new Response(combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength), {
-                                            status: 200,
-                                            statusText: response.statusText || 'OK',
-                                            headers: cleanResponseHeaders(response.headers, cType)
-                                        });
-                                    }
-                                }
-                                return new Response(buf, {
-                                    status: 200,
-                                    statusText: response.statusText || 'OK',
-                                    headers: cleanResponseHeaders(response.headers, cType)
-                                });
+                            const segCodecVerified = isSegmentCodecVerifiedForProfile(urlStr, urlWithoutQuery, channelName, expectedProfile);
+                            const restoreKey = getCanonicalRestoreKey(channelName, expectedProfile);
+                            if (claimedRestoreKey && claimedRestoreKey !== restoreKey) {
+                                releaseRestoreClaim();
                             }
+                            const canRestoreNeutralInit = !isTsChunk && !isInitChunk && segCodecVerified &&
+                                isNeutralInitActive(channelName, expectedProfile) &&
+                                typeof response.arrayBuffer === 'function' &&
+                                (claimedRestoreKey === restoreKey || (!claimedRestoreKey && !neutralInitRestoreClaimedByKey[restoreKey]));
 
-                            if (isInitChunk) {
+                            if (canRestoreNeutralInit) {
+                                if (!claimedRestoreKey) {
+                                    neutralInitRestoreClaimedByKey[restoreKey] = true;
+                                    claimedRestoreKey = restoreKey;
+                                }
+                                bodyConsumed = true;
+                                try {
+                                    const buf = await response.arrayBuffer();
+                                    if (buf && buf.byteLength > 0) {
+                                        const u8 = new Uint8Array(buf);
+                                        const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
+                                        if (hasFtyp && hasMoov && !hasMoof) {
+                                            cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
+                                            return new Response(buf, {
+                                                status: 200,
+                                                statusText: response.statusText || 'OK',
+                                                headers: cleanResponseHeaders(response.headers, cType)
+                                            });
+                                        }
+                                        const cachedInit = getCachedInitForProfile(channelName, expectedProfile);
+                                        if (hasFtyp && hasMoov) {
+                                            cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile, preFetchFillerSeq, preFetchInitEpoch);
+                                            markRealInitServed(channelName, expectedProfile);
+                                        } else if (cachedInit && cachedInit.buffer) {
+                                            // Guard against prepending real cachedInit + high-epoch live media onto a timestampOffset=0
+                                            // neutral SourceBuffer without a discontinuity reset (prevents 6.77-hour disjoint gap).
+                                            const liveTiming = extractFmp4TimingSummary(u8, cachedInit.trackMeta || null);
+                                            const neutralBaseEpoch = getAliasMax(neutralBaseEpochSecByKey, channelName, expectedProfile, 0);
+                                            const neutralEndSec = getAliasMax(neutralLastEndSecByKey, channelName, expectedProfile, 0);
+                                            let liveFirstSec = null;
+                                            if (liveTiming && cachedInit.trackMeta && cachedInit.trackMeta.timescaleByTrack) {
+                                                for (const tid of Object.keys(liveTiming)) {
+                                                    const ts = cachedInit.trackMeta.timescaleByTrack[tid];
+                                                    if (ts > 0 && liveTiming[tid] && typeof liveTiming[tid].firstTfdt === 'bigint') {
+                                                        const sec = Number(liveTiming[tid].firstTfdt) / ts;
+                                                        if (Number.isFinite(sec) && (liveFirstSec === null || sec < liveFirstSec)) {
+                                                            liveFirstSec = sec;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            const wouldCreateHugeDisjointGap = Boolean(
+                                                neutralBaseEpoch === 0 &&
+                                                liveFirstSec !== null &&
+                                                (liveFirstSec - neutralEndSec) > 60 &&
+                                                !hasRecentLiveDiscontinuityReset(channelName)
+                                            );
+                                            if (wouldCreateHugeDisjointGap) {
+                                                recordLivePresentationSec(channelName, liveTiming, cachedInit.trackMeta);
+                                                if (channelName) {
+                                                    pendingDiscontinuityForNeutralRestoreByChannel[String(channelName).toLowerCase()] = Date.now();
+                                                }
+                                                return await buildNeutralSegmentResponse({
+                                                    urlStr,
+                                                    urlWithoutQuery,
+                                                    channelName,
+                                                    isTs: false,
+                                                    isInitSegment: false,
+                                                    advanceTs: false,
+                                                    allowInitPassthrough: false,
+                                                    rawUrl: url,
+                                                    fetchOptions: options
+                                                });
+                                            }
+                                            cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile, preFetchFillerSeq, preFetchInitEpoch);
+                                            const combined = concatUint8Arrays(new Uint8Array(cachedInit.buffer), u8);
+                                            markRealInitServed(channelName, expectedProfile);
+                                            return new Response(combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength), {
+                                                status: 200,
+                                                statusText: response.statusText || 'OK',
+                                                headers: cleanResponseHeaders(response.headers, cType)
+                                            });
+                                        } else {
+                                            cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile, preFetchFillerSeq, preFetchInitEpoch);
+                                        }
+                                    }
+                                    return new Response(buf, {
+                                        status: 200,
+                                        statusText: response.statusText || 'OK',
+                                        headers: cleanResponseHeaders(response.headers, cType)
+                                    });
+                                } finally {
+                                    releaseRestoreClaim();
+                                }
+                            }
+                            releaseRestoreClaim();
+
+                            if (isInitChunk && segCodecVerified) {
                                 markRealInitServed(channelName, expectedProfile, preFetchNeutralSeq);
                             } else if (isTsChunk) {
                                 notifyNeutralMediaState(false, channelName);
@@ -2688,8 +3838,8 @@
                                             const { hasFtyp, hasMoov, hasMoof } = inspectMp4Boxes(u8);
                                             if (hasFtyp && hasMoov && !hasMoof) {
                                                 cacheLiveInitEntry(buf, cType, urlStr, urlWithoutQuery, channelName, expectedProfile, preFetchNeutralSeq);
-                                            } else {
-                                                cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile);
+                                            } else if (segCodecVerified) {
+                                                cacheLiveMediaEntry(buf, cType, urlStr, channelName, expectedProfile, preFetchFillerSeq, preFetchInitEpoch);
                                             }
                                         } else {
                                             lastValidMediaSegment = { buffer: buf, contentType: cType, isTs: isTsChunk, url: urlStr, channelName: channelName };
@@ -2702,13 +3852,17 @@
                                 }).catch(function () {});
                             }
                         } catch (e) {
+                            releaseRestoreClaim();
                             if (isFetchAborted(e) || bodyConsumed || response.bodyUsed) {
                                 throw e;
                             }
                         }
+                    } else {
+                        releaseRestoreClaim();
                     }
                     return response;
                 }
+                releaseRestoreClaim();
                 const isMediaChunk = reqMethod === 'GET' && (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
                 if (isMediaChunk && !urlWithoutQuery.endsWith('.m3u8')) {
                     const isTs = urlWithoutQuery.endsWith('.ts');
@@ -2732,6 +3886,7 @@
                 }
                 return response;
             }).catch(async function (err) {
+                releaseRestoreClaim();
                 if (isFetchAborted(err)) {
                     throw err;
                 }
@@ -2757,11 +3912,8 @@
                     });
                 }
                 if (urlWithoutQuery.endsWith('.m3u8')) {
-                    const cached = lastValidPlaylistByUrl[urlStr] ||
-                                   lastValidPlaylistByUrl[urlWithoutQuery] ||
-                                   (channelName && lastValidPlaylistByUrl[channelName]) ||
-                                   lastValidPlaylistByUrl['__global_last_media_playlist__'];
-                    if (cached && cached.includes('#EXTINF:')) {
+                    const cached = getCachedMediaPlaylistFallback(urlStr, urlWithoutQuery, channelName);
+                    if (cached) {
                         return new Response(cached, {
                             status: 200,
                             statusText: 'OK',
@@ -2812,9 +3964,14 @@
                 syntheticDiscSeqs: new Set(),
                 slidOutSyntheticDiscOffset: 0,
                 lastOutMediaSeq: -1,
+                minOutMediaSeq: -1,
+                lastMonotonicPlaylist: null,
+                returnedCachedMonotonic: false,
                 lastOutDiscSeq: -1,
                 lastOutMaxDsn: -1,
-                hasObservedNativeDiscontinuity: false
+                hasObservedNativeDiscontinuity: false,
+                emittedSegmentDsn: new Map(),
+                emittedDsnBySeq: new Map()
             };
             streamInfo.variantStates.set(variantKey, variantState);
             while (streamInfo.variantStates.size > 20) {
@@ -2822,8 +3979,11 @@
             }
         }
         if (!variantState.syntheticDiscSeqs) variantState.syntheticDiscSeqs = new Set();
+        if (!variantState.emittedSegmentDsn) variantState.emittedSegmentDsn = new Map();
+        if (!variantState.emittedDsnBySeq) variantState.emittedDsnBySeq = new Map();
         if (typeof variantState.slidOutSyntheticDiscOffset !== 'number') variantState.slidOutSyntheticDiscOffset = 0;
         if (typeof variantState.lastOutMediaSeq !== 'number') variantState.lastOutMediaSeq = -1;
+        if (typeof variantState.minOutMediaSeq !== 'number') variantState.minOutMediaSeq = -1;
         if (typeof variantState.lastOutDiscSeq !== 'number') variantState.lastOutDiscSeq = -1;
         if (typeof variantState.lastOutMaxDsn !== 'number') variantState.lastOutMaxDsn = -1;
         if (typeof variantState.isMidroll !== 'boolean') variantState.isMidroll = false;
@@ -3066,10 +4226,47 @@
             const mapUri = m[1];
             let fullMapUri = mapUri;
             try { fullMapUri = new URL(mapUri, playlistUrl || 'https://www.twitch.tv').href; } catch (e) {}
-            LiveInitMapCache.add(mapUri);
-            LiveInitMapCache.add(fullMapUri);
-            LiveInitMapCache.add(mapUri.split('?')[0]);
-            LiveInitMapCache.add(fullMapUri.split('?')[0]);
+            const lruAdd = (val) => {
+                if (LiveInitMapCache.has(val)) LiveInitMapCache.delete(val);
+                LiveInitMapCache.add(val);
+            };
+            lruAdd(mapUri);
+            lruAdd(fullMapUri);
+            lruAdd(mapUri.split('?')[0]);
+            lruAdd(fullMapUri.split('?')[0]);
+        }
+
+        const hasFmp4MediaUrl = segments.some(s => {
+            const cleanSegUrl = s.url.split('?')[0].toLowerCase();
+            return cleanSegUrl.endsWith('.mp4') || cleanSegUrl.endsWith('.m4s');
+        });
+        const hasTsSegment = segments.some(s => s.url.split('?')[0].toLowerCase().endsWith('.ts'));
+        const isTsPlaylist = hasTsSegment && !hasFmp4MediaUrl;
+        if (isTsPlaylist) {
+            variantState.lastLiveMapTag = null;
+            variantState.nativeSourceMapTag = null;
+            if (streamInfo._lastMapVariantKey === variantKey) {
+                streamInfo.lastLiveMapTag = null;
+            }
+            if (streamInfo._lastNativeMapVariantKey === variantKey) {
+                streamInfo.nativeSourceMapTag = null;
+            }
+        }
+
+        let hasExplicitMediaSeq = false;
+        let rawMediaSeq = 0;
+        let rawDiscSeq = 0;
+        for (let idx = 0; idx < headerLines.length; idx++) {
+            if (headerLines[idx].startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                const val = parseInt(headerLines[idx].split(':')[1], 10);
+                if (!isNaN(val) && val >= 0) {
+                    rawMediaSeq = val;
+                    hasExplicitMediaSeq = true;
+                }
+            } else if (headerLines[idx].startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                const val = parseInt(headerLines[idx].split(':')[1], 10);
+                if (!isNaN(val) && val >= 0) rawDiscSeq = val;
+            }
         }
 
         let headerMapIsAd = false;
@@ -3133,7 +4330,20 @@
             }
         }
 
-        let prevType = variantState.lastSegmentType === 'ad' ? 'ad' : 'live';
+        const lookupVariantPrevDsn = (segSeq, segUrl, segFullUrl) => {
+            if (segFullUrl && variantState.emittedSegmentDsn.has(segFullUrl)) {
+                return variantState.emittedSegmentDsn.get(segFullUrl);
+            }
+            if (segUrl && variantState.emittedSegmentDsn.has(segUrl)) {
+                return variantState.emittedSegmentDsn.get(segUrl);
+            }
+            if (hasExplicitMediaSeq && typeof segSeq === 'number' && variantState.emittedDsnBySeq.has(segSeq)) {
+                return variantState.emittedDsnBySeq.get(segSeq);
+            }
+            return undefined;
+        };
+
+        let prevType = null;
 
         for (let i = 0; i < segments.length; i++) {
             const seg = segments[i];
@@ -3201,10 +4411,28 @@
                 }
             }
 
-            const isTransition = (currType !== prevType);
-            const shouldHaveDiscontinuity = isTransition || streamInfo.discontinuitySegments.has(seg.fullUrl) || streamInfo.discontinuitySegments.has(seg.url);
+            const isTransition = (prevType !== null && currType !== prevType);
+            const isRememberedDisc = streamInfo.discontinuitySegments.has(seg.fullUrl) || streamInfo.discontinuitySegments.has(seg.url);
             const hasHeaderNativeDisc = i === 0 && headerLines.includes('#EXT-X-DISCONTINUITY');
             const hasExistingDisc = hasHeaderNativeDisc || seg.tags.some(t => t === '#EXT-X-DISCONTINUITY');
+            let alreadyFoldedByUpstream = false;
+            if (i === 0 && !isTransition && isRememberedDisc && !hasExistingDisc) {
+                const prevSegDsn = lookupVariantPrevDsn(rawMediaSeq, seg.url, seg.fullUrl);
+                const currentBaseDiscSeq = rawDiscSeq + (hasExplicitMediaSeq ? (variantState.slidOutSyntheticDiscOffset || 0) : 0);
+                if (prevSegDsn !== undefined) {
+                    alreadyFoldedByUpstream = currentBaseDiscSeq >= prevSegDsn;
+                } else if (rawDiscSeq > 0 && variantState.lastOutDiscSeq >= 0 && rawDiscSeq > variantState.lastOutDiscSeq) {
+                    alreadyFoldedByUpstream = true;
+                }
+                if (alreadyFoldedByUpstream) {
+                    streamInfo.discontinuitySegments.delete(seg.fullUrl);
+                    streamInfo.discontinuitySegments.delete(seg.url);
+                    if (hasExplicitMediaSeq) {
+                        variantState.syntheticDiscSeqs.delete(rawMediaSeq);
+                    }
+                }
+            }
+            const shouldHaveDiscontinuity = isTransition || (isRememberedDisc && !alreadyFoldedByUpstream);
 
             if (shouldHaveDiscontinuity) {
                 if (!hasExistingDisc) {
@@ -3214,8 +4442,8 @@
                 streamInfo.discontinuitySegments.add(seg.fullUrl);
                 streamInfo.discontinuitySegments.add(seg.url);
 
-                // Restore live initialization map tag when transitioning across discontinuity into a live segment
-                if (currType === 'live' && variantState.lastLiveMapTag) {
+                // Restore live initialization map tag when transitioning across discontinuity into a live segment (fMP4 only)
+                if (currType === 'live' && !isTsPlaylist && variantState.lastLiveMapTag) {
                     const hasMapTag = seg.tags.some(t => t.startsWith('#EXT-X-MAP'));
                     if (!hasMapTag) {
                         const discIdx = seg.tags.indexOf('#EXT-X-DISCONTINUITY');
@@ -3258,10 +4486,7 @@
             streamInfo.IsMidroll = true;
             variantState.prerollOnlyPollCount = 0;
             streamInfo.prerollOnlyPollCount = 0;
-            const isFmp4Stream = Boolean(headerMapTag) || segments.some(s => {
-                const cleanSegUrl = s.url.split('?')[0].toLowerCase();
-                return cleanSegUrl.endsWith('.mp4') || cleanSegUrl.endsWith('.m4s') || s.tags.some(t => t.startsWith('#EXT-X-MAP'));
-            });
+            const isFmp4Stream = !isTsPlaylist && (Boolean(headerMapTag) || hasFmp4MediaUrl || segments.some(s => s.tags.some(t => t.startsWith('#EXT-X-MAP'))));
             const liveSegments = segments.filter(s => !s.isAd);
 
             if ((isFmp4Stream || variantState.lastRemovedLeadingCount > 0) && liveSegments.length > 0) {
@@ -3320,7 +4545,7 @@
                     if (isExplicitPreroll) {
                         variantState.hasStartedLive = false;
                     }
-                    const keepCount = segments.length > 5 ? 2 : 1;
+                    const keepCount = segments.length >= 4 ? 2 : 1;
                     if (segments.length > keepCount) {
                         removedLeadingCount = segments.length - keepCount;
                         segmentsToOutput = segments.slice(-keepCount);
@@ -3344,28 +4569,67 @@
             }
         }
 
-        let hasExplicitMediaSeq = false;
-        let rawMediaSeq = 0;
-        let rawDiscSeq = 0;
-        for (let idx = 0; idx < headerLines.length; idx++) {
-            if (headerLines[idx].startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
-                const val = parseInt(headerLines[idx].split(':')[1], 10);
-                if (!isNaN(val) && val >= 0) {
-                    rawMediaSeq = val;
-                    hasExplicitMediaSeq = true;
-                }
-            } else if (headerLines[idx].startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
-                const val = parseInt(headerLines[idx].split(':')[1], 10);
-                if (!isNaN(val) && val >= 0) rawDiscSeq = val;
-            }
+        const strippedLeadingAdCount = removedLeadingCount;
+        let trimmedStaleLeadingCount = 0;
+        let droppedStaleMapTag = null;
+        let outMediaSeq = rawMediaSeq + removedLeadingCount;
+        variantState.returnedCachedMonotonic = false;
+        const transitionedAdToLive = Boolean(
+            variantState.lastSegmentType === 'ad' &&
+            segmentsToOutput.length > 0 &&
+            !segmentsToOutput[0].isAd
+        );
+        if (hasExplicitMediaSeq && transitionedAdToLive) {
+            variantState.minOutMediaSeq = outMediaSeq;
+            variantState.lastMonotonicPlaylist = null;
         }
-        const outMediaSeq = rawMediaSeq + removedLeadingCount;
-        if (hasExplicitMediaSeq && variantState.lastOutMediaSeq >= 0 && outMediaSeq < variantState.lastOutMediaSeq) {
+        if (hasExplicitMediaSeq && variantState.minOutMediaSeq >= 0 && outMediaSeq < variantState.minOutMediaSeq) {
+            const isGenuineSessionRestart = Boolean(
+                (isExplicitPreroll && rawMediaSeq === 0) ||
+                (variantState.minOutMediaSeq - outMediaSeq > 100)
+            );
+            if (isGenuineSessionRestart) {
+                const prevDiscFloor = Math.max(
+                    variantState.lastOutDiscSeq >= 0 ? variantState.lastOutDiscSeq : 0,
+                    variantState.lastOutMaxDsn >= 0 ? variantState.lastOutMaxDsn : 0
+                );
+                variantState.syntheticDiscSeqs.clear();
+                variantState.emittedSegmentDsn.clear();
+                variantState.emittedDsnBySeq.clear();
+                variantState.slidOutSyntheticDiscOffset = Math.max(0, prevDiscFloor - rawDiscSeq);
+                variantState.hasObservedNativeDiscontinuity = false;
+                variantState.minOutMediaSeq = outMediaSeq;
+                variantState.lastMonotonicPlaylist = null;
+            } else {
+                const dropCount = variantState.minOutMediaSeq - outMediaSeq;
+                if (dropCount < segmentsToOutput.length) {
+                    for (let dIdx = 0; dIdx < dropCount; dIdx++) {
+                        const dSeg = segmentsToOutput[dIdx];
+                        if (dSeg && Array.isArray(dSeg.tags)) {
+                            for (const tag of dSeg.tags) {
+                                if (tag.startsWith('#EXT-X-MAP:') && !isMapTagKnownAd(tag)) {
+                                    droppedStaleMapTag = tag;
+                                }
+                            }
+                        }
+                    }
+                    trimmedStaleLeadingCount = dropCount;
+                    removedLeadingCount += dropCount;
+                    segmentsToOutput = segmentsToOutput.slice(dropCount);
+                    outMediaSeq = variantState.minOutMediaSeq;
+                } else if (variantState.lastMonotonicPlaylist) {
+                    variantState.returnedCachedMonotonic = true;
+                    return variantState.lastMonotonicPlaylist;
+                }
+            }
+        } else if (hasExplicitMediaSeq && variantState.lastOutMediaSeq >= 0 && outMediaSeq < variantState.lastOutMediaSeq) {
             const prevDiscFloor = Math.max(
                 variantState.lastOutDiscSeq >= 0 ? variantState.lastOutDiscSeq : 0,
                 variantState.lastOutMaxDsn >= 0 ? variantState.lastOutMaxDsn : 0
             );
             variantState.syntheticDiscSeqs.clear();
+            variantState.emittedSegmentDsn.clear();
+            variantState.emittedDsnBySeq.clear();
             variantState.slidOutSyntheticDiscOffset = Math.max(0, prevDiscFloor - rawDiscSeq);
             variantState.hasObservedNativeDiscontinuity = false;
         }
@@ -3391,57 +4655,73 @@
                 }
             }
 
-            // Remove headerMapTag from headerLines when leading ad segments are stripped and firstOutputSeg is live
-            if (headerMapTag && !firstOutputSeg.isAd) {
-                const mapIdx = headerLines.indexOf(headerMapTag);
-                if (mapIdx !== -1) {
-                    headerLines.splice(mapIdx, 1);
+            if (strippedLeadingAdCount > 0) {
+                // Remove headerMapTag from headerLines when leading ad segments are stripped and firstOutputSeg is live
+                if (headerMapTag && !firstOutputSeg.isAd) {
+                    const mapIdx = headerLines.indexOf(headerMapTag);
+                    if (mapIdx !== -1) {
+                        headerLines.splice(mapIdx, 1);
+                    }
                 }
-            }
-            while (headerLines.length > 0 && headerLines[headerLines.length - 1].startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
-                headerLines.pop();
-            }
-
-            if (rawDiscSeq > 0 || removedNativeDiscCount > 0 || firstOutputSeg.nativeDiscontinuityCount > 0) {
-                variantState.hasObservedNativeDiscontinuity = true;
-            }
-            const hasNativeDiscontinuityContext = Boolean(
-                rawDiscSeq > 0 ||
-                removedNativeDiscCount > 0 ||
-                firstOutputSeg.nativeDiscontinuityCount > 0 ||
-                variantState.hasObservedNativeDiscontinuity
-            );
-
-            if (!firstOutputSeg.isAd) {
-                if (!firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
-                    firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
-                    firstOutputSeg.addedSyntheticDiscontinuity = true;
+                while (headerLines.length > 0 && headerLines[headerLines.length - 1].startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                    headerLines.pop();
                 }
-                streamInfo.discontinuitySegments.add(firstOutputSeg.fullUrl);
-                streamInfo.discontinuitySegments.add(firstOutputSeg.url);
-            } else {
-                const needsInitialSyntheticDisc = !hasNativeDiscontinuityContext && (
-                    (variantState.syntheticDiscSeqs.size === 0 && variantState.slidOutSyntheticDiscOffset === 0) ||
-                    (hasExplicitMediaSeq && variantState.syntheticDiscSeqs.has(outMediaSeq))
+
+                if (rawDiscSeq > 0 || removedNativeDiscCount > 0 || firstOutputSeg.nativeDiscontinuityCount > 0) {
+                    variantState.hasObservedNativeDiscontinuity = true;
+                }
+                const hasNativeDiscontinuityContext = Boolean(
+                    rawDiscSeq > 0 ||
+                    removedNativeDiscCount > 0 ||
+                    firstOutputSeg.nativeDiscontinuityCount > 0 ||
+                    variantState.hasObservedNativeDiscontinuity
                 );
-                if (needsInitialSyntheticDisc && !firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
-                    firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
-                    firstOutputSeg.addedSyntheticDiscontinuity = true;
-                }
-            }
 
-            const candidateHeaderMap = (!headerMapIsAd && headerMapTag && !isMapTagKnownAd(headerMapTag)) ? headerMapTag : null;
-            const effectiveLiveMap = variantState.lastLiveMapTag || candidateHeaderMap;
-            if (effectiveLiveMap && !firstOutputSeg.isAd && !variantState.lastLiveMapTag && effectiveLiveMap !== '#EXT-X-MAP:URI="index-dvr.mp4"') {
-                saveLiveMapTag(effectiveLiveMap);
-            }
-
-            if (!firstOutputSeg.isAd && effectiveLiveMap && effectiveLiveMap !== '#EXT-X-MAP:URI="index-dvr.mp4"' && !firstOutputSeg.tags.some(t => t.startsWith('#EXT-X-MAP'))) {
-                const discIdx = firstOutputSeg.tags.indexOf('#EXT-X-DISCONTINUITY');
-                if (discIdx !== -1) {
-                    firstOutputSeg.tags.splice(discIdx + 1, 0, effectiveLiveMap);
+                if (!firstOutputSeg.isAd) {
+                    const prevFirstDsn = lookupVariantPrevDsn(outMediaSeq, firstOutputSeg.url, firstOutputSeg.fullUrl);
+                    const projectedBaseDiscSeq = rawDiscSeq + removedNativeDiscCount + (hasExplicitMediaSeq ? (variantState.slidOutSyntheticDiscOffset || 0) : 0);
+                    const alreadyAtOrPastPrevDsn = prevFirstDsn !== undefined && projectedBaseDiscSeq >= prevFirstDsn;
+                    if (!alreadyAtOrPastPrevDsn && !firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                        firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
+                        firstOutputSeg.addedSyntheticDiscontinuity = true;
+                    }
+                    if (!alreadyAtOrPastPrevDsn) {
+                        streamInfo.discontinuitySegments.add(firstOutputSeg.fullUrl);
+                        streamInfo.discontinuitySegments.add(firstOutputSeg.url);
+                    }
+                    if (typeof self !== 'undefined' && typeof self._noteLiveDiscontinuityReset === 'function' && streamInfo.ChannelName) {
+                        self._noteLiveDiscontinuityReset(streamInfo.ChannelName);
+                    }
                 } else {
-                    firstOutputSeg.tags.unshift(effectiveLiveMap);
+                    const needsInitialSyntheticDisc = !hasNativeDiscontinuityContext && (
+                        (variantState.syntheticDiscSeqs.size === 0 && variantState.slidOutSyntheticDiscOffset === 0) ||
+                        (hasExplicitMediaSeq && variantState.syntheticDiscSeqs.has(outMediaSeq))
+                    );
+                    if (needsInitialSyntheticDisc && !firstOutputSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                        firstOutputSeg.tags.unshift('#EXT-X-DISCONTINUITY');
+                        firstOutputSeg.addedSyntheticDiscontinuity = true;
+                    }
+                }
+
+                const candidateHeaderMap = (!isTsPlaylist && !headerMapIsAd && headerMapTag && !isMapTagKnownAd(headerMapTag)) ? headerMapTag : null;
+                const effectiveLiveMap = !isTsPlaylist ? (variantState.lastLiveMapTag || candidateHeaderMap) : null;
+                if (effectiveLiveMap && !firstOutputSeg.isAd && !variantState.lastLiveMapTag && effectiveLiveMap !== '#EXT-X-MAP:URI="index-dvr.mp4"') {
+                    saveLiveMapTag(effectiveLiveMap);
+                }
+
+                if (!isTsPlaylist && !firstOutputSeg.isAd && effectiveLiveMap && effectiveLiveMap !== '#EXT-X-MAP:URI="index-dvr.mp4"' && !firstOutputSeg.tags.some(t => t.startsWith('#EXT-X-MAP'))) {
+                    const discIdx = firstOutputSeg.tags.indexOf('#EXT-X-DISCONTINUITY');
+                    if (discIdx !== -1) {
+                        firstOutputSeg.tags.splice(discIdx + 1, 0, effectiveLiveMap);
+                    } else {
+                        firstOutputSeg.tags.unshift(effectiveLiveMap);
+                    }
+                }
+            } else if (trimmedStaleLeadingCount > 0 && droppedStaleMapTag && !isTsPlaylist) {
+                const hasMapBeforeFirst = headerLines.some(l => l.startsWith('#EXT-X-MAP:')) ||
+                    firstOutputSeg.tags.some(t => t.startsWith('#EXT-X-MAP:'));
+                if (!hasMapBeforeFirst) {
+                    firstOutputSeg.tags.unshift(droppedStaleMapTag);
                 }
             }
         }
@@ -3455,17 +4735,26 @@
                         variantState.syntheticDiscSeqs.add(segSeq);
                     } else if (variantState.syntheticDiscSeqs.has(segSeq)) {
                         const hasNativeDisc = seg.nativeDiscontinuityCount > 0 || (idx === 0 && headerLines.includes('#EXT-X-DISCONTINUITY'));
-                        if (hasNativeDisc) {
+                        const segPrevDsn = (idx === 0) ? lookupVariantPrevDsn(segSeq, seg.url, seg.fullUrl) : undefined;
+                        const foldedAtHead = idx === 0 && segPrevDsn !== undefined &&
+                            (rawDiscSeq + removedNativeDiscCount + variantState.slidOutSyntheticDiscOffset) >= segPrevDsn;
+                        if (hasNativeDisc || foldedAtHead) {
                             variantState.syntheticDiscSeqs.delete(segSeq);
                         } else if (!seg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
                             seg.tags.unshift('#EXT-X-DISCONTINUITY');
                         }
                     }
                 }
+                const firstOutSeg = segmentsToOutput[0];
+                const firstOutPrevDsn = lookupVariantPrevDsn(outMediaSeq, firstOutSeg.url, firstOutSeg.fullUrl);
+                const firstOutHasInlineDisc = headerLines.includes('#EXT-X-DISCONTINUITY') || firstOutSeg.tags.some(t => t === '#EXT-X-DISCONTINUITY');
                 for (const trackedSeq of Array.from(variantState.syntheticDiscSeqs)) {
                     if (trackedSeq < outMediaSeq) {
                         variantState.syntheticDiscSeqs.delete(trackedSeq);
-                        variantState.slidOutSyntheticDiscOffset++;
+                        const projectedFirstDsn = rawDiscSeq + removedNativeDiscCount + variantState.slidOutSyntheticDiscOffset + (firstOutHasInlineDisc ? 1 : 0);
+                        if (firstOutPrevDsn === undefined || projectedFirstDsn < firstOutPrevDsn) {
+                            variantState.slidOutSyntheticDiscOffset++;
+                        }
                     }
                 }
                 variantState.lastOutMediaSeq = outMediaSeq;
@@ -3481,7 +4770,7 @@
             }
         }
 
-        if (segmentsToOutput.length > 0) {
+        if (segmentsToOutput.length > 0 && !isTsPlaylist) {
             const firstSeg = segmentsToOutput[0];
             const candidateHeaderMap = (!headerMapIsAd && headerMapTag && !isMapTagKnownAd(headerMapTag)) ? headerMapTag : null;
             const effectiveLiveMap = variantState.lastLiveMapTag || candidateHeaderMap;
@@ -3540,14 +4829,59 @@
             });
         }
 
+        const cleanedFooterTags = [];
+        for (const t of footerTags) {
+            if (t.startsWith('#EXT-X-MAP')) {
+                if (isMapTagKnownAd(t)) {
+                    const mapMatch = t.match(/URI="([^"]+)"/);
+                    if (mapMatch && mapMatch[1] && typeof AdSegmentCache !== 'undefined') {
+                        const mapUri = mapMatch[1];
+                        const mapUriLower = mapUri.toLowerCase();
+                        const hasAdPattern = /commercial|stitched|amazon|twitch-ad|ad-break/i.test(mapUriLower);
+                        const isLiveIndexDvr = mapUriLower.split('?')[0].endsWith('index-dvr.mp4') && !hasAdPattern;
+                        if (!isLiveIndexDvr) {
+                            let fullMapUri = mapUri;
+                            try { fullMapUri = new URL(mapUri, playlistUrl || 'https://www.twitch.tv').href; } catch (e) {}
+                            const now = Date.now();
+                            AdSegmentCache.set(mapUri, now);
+                            AdSegmentCache.set(fullMapUri, now);
+                            AdSegmentCache.set(mapUri.split('?')[0], now);
+                            AdSegmentCache.set(fullMapUri.split('?')[0], now);
+                            if (typeof AdInitMapCache !== 'undefined') {
+                                AdInitMapCache.add(mapUri);
+                                AdInitMapCache.add(fullMapUri);
+                                AdInitMapCache.add(mapUri.split('?')[0]);
+                                AdInitMapCache.add(fullMapUri.split('?')[0]);
+                            }
+                        }
+                    }
+                } else if (!isTsPlaylist) {
+                    saveLiveMapTag(t);
+                    registerLiveMapTag(t);
+                }
+                // Never emit orphan trailing #EXT-X-MAP with no segment following it
+                continue;
+            }
+            if (t === '#EXT-X-DISCONTINUITY' || t.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || t.startsWith('#EXT-X-KEY:') || t.startsWith('#EXT-X-BYTERANGE:')) {
+                // Never emit orphan trailing discontinuity/segment tags with no segment following them
+                continue;
+            }
+            cleanedFooterTags.push(t);
+        }
+
         const outputLines = [...headerLines];
         for (const seg of segmentsToOutput) {
+            if (!seg.isAd && seg.tags.some(t => t === '#EXT-X-DISCONTINUITY')) {
+                if (typeof self !== 'undefined' && typeof self._noteLiveDiscontinuityReset === 'function' && streamInfo.ChannelName) {
+                    self._noteLiveDiscontinuityReset(streamInfo.ChannelName);
+                }
+            }
             for (const t of seg.tags) {
                 outputLines.push(t);
             }
             outputLines.push(seg.url);
         }
-        for (const t of footerTags) {
+        for (const t of cleanedFooterTags) {
             outputLines.push(t);
         }
 
@@ -3562,22 +4896,63 @@
             }
             sanitizedLines.push(line);
         }
+        if (segmentsToOutput.length > 0) {
+            let lastMediaIdx = -1;
+            for (let idx = sanitizedLines.length - 1; idx >= 0; idx--) {
+                if (sanitizedLines[idx] && !sanitizedLines[idx].startsWith('#')) {
+                    lastMediaIdx = idx;
+                    break;
+                }
+            }
+            if (lastMediaIdx >= 0) {
+                for (let idx = sanitizedLines.length - 1; idx > lastMediaIdx; idx--) {
+                    const ln = sanitizedLines[idx];
+                    if (ln === '#EXT-X-DISCONTINUITY' || ln.startsWith('#EXT-X-MAP')) {
+                        sanitizedLines.splice(idx, 1);
+                    }
+                }
+            }
+        }
 
+        const nextEmittedDsn = new Map();
+        const nextEmittedDsnBySeq = new Map();
         let emittedDiscSeq = 0;
         let emittedInlineDiscs = 0;
+        let runningDsn = 0;
+        let emittedSegIndex = 0;
         for (let idx = 0; idx < sanitizedLines.length; idx++) {
             const ln = sanitizedLines[idx];
             if (ln.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
                 const parsed = parseInt(ln.split(':')[1], 10);
-                if (!isNaN(parsed) && parsed >= 0) emittedDiscSeq = parsed;
+                if (!isNaN(parsed) && parsed >= 0) {
+                    emittedDiscSeq = parsed;
+                    runningDsn = parsed;
+                }
             } else if (ln === '#EXT-X-DISCONTINUITY') {
                 emittedInlineDiscs++;
+                runningDsn++;
+            } else if (ln && !ln.startsWith('#')) {
+                nextEmittedDsn.set(ln, runningDsn);
+                try {
+                    nextEmittedDsn.set(new URL(ln, playlistUrl || 'https://www.twitch.tv').href, runningDsn);
+                } catch (e) {}
+                if (hasExplicitMediaSeq) {
+                    nextEmittedDsnBySeq.set(outMediaSeq + emittedSegIndex, runningDsn);
+                }
+                emittedSegIndex++;
             }
         }
+        variantState.emittedSegmentDsn = nextEmittedDsn;
+        variantState.emittedDsnBySeq = nextEmittedDsnBySeq;
         variantState.lastOutDiscSeq = emittedDiscSeq;
         variantState.lastOutMaxDsn = emittedDiscSeq + emittedInlineDiscs;
 
-        return sanitizedLines.join('\n');
+        const finalizedPlaylist = sanitizedLines.join('\n');
+        if (hasExplicitMediaSeq && segmentsToOutput.length > 0) {
+            variantState.minOutMediaSeq = Math.max(variantState.minOutMediaSeq, outMediaSeq);
+            variantState.lastMonotonicPlaylist = finalizedPlaylist;
+        }
+        return finalizedPlaylist;
     }
 
     function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
@@ -3665,8 +5040,36 @@
         if (activeCodecs) {
             streamInfo.ActiveCodecs = activeCodecs;
         }
-        if (textStr.includes('#EXT-X-MAP') || /\.(?:mp4|m4s)(?:\?|$)/im.test(textStr)) {
+        const detectPlaylistContainer = (playlistBody) => {
+            if (!playlistBody || typeof playlistBody !== 'string') return null;
+            let hasMap = false;
+            let hasFmp4 = false;
+            let hasTs = false;
+            const cLines = playlistBody.replaceAll('\r', '').split('\n');
+            for (let idx = 0; idx < cLines.length; idx++) {
+                const tr = cLines[idx].trim();
+                if (!tr) continue;
+                if (tr.startsWith('#EXT-X-MAP:')) {
+                    hasMap = true;
+                } else if (!tr.startsWith('#')) {
+                    const cleanUrl = tr.split('?')[0].toLowerCase();
+                    if (cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.m4s')) hasFmp4 = true;
+                    else if (cleanUrl.endsWith('.ts')) hasTs = true;
+                }
+            }
+            if (hasTs && !hasFmp4) return 'ts';
+            if (hasFmp4 || hasMap) return 'fmp4';
+            return null;
+        };
+        const sourceContainer = detectPlaylistContainer(textStr);
+        if (sourceContainer === 'fmp4') {
             streamInfo.isFmp4 = true;
+        } else if (sourceContainer === 'ts' && typeof streamInfo.isFmp4 === 'undefined') {
+            streamInfo.isFmp4 = false;
+        }
+        if (sourceContainer) {
+            if (!streamInfo.containerByVariant) streamInfo.containerByVariant = new Map();
+            streamInfo.containerByVariant.set(variantBaseUrl, sourceContainer);
         }
         const registerPlaylistSegmentCodecs = (playlistBody, codecsValue, registerCleanLiveMaps = false) => {
             if (typeof playlistBody !== 'string') return;
@@ -3674,6 +5077,14 @@
             const hasChannelMap = Boolean(streamInfo.ChannelName && typeof SegmentChannelByUrl !== 'undefined' && SegmentChannelByUrl);
             const canRegisterLiveMaps = Boolean(registerCleanLiveMaps && typeof LiveInitMapCache !== 'undefined' && LiveInitMapCache);
             if (!hasCodecMap && !hasChannelMap && !canRegisterLiveMaps) return;
+            const lruMapSet = (map, k, v) => {
+                if (map.has(k)) map.delete(k);
+                map.set(k, v);
+            };
+            const lruSetAdd = (set, v) => {
+                if (set.has(v)) set.delete(v);
+                set.add(v);
+            };
             const pLines = playlistBody.replaceAll('\r', '').split('\n');
             for (let idx = 0; idx < pLines.length; idx++) {
                 const l = pLines[idx].trim();
@@ -3688,6 +5099,16 @@
                         targetUri = m[1];
                         isMapLine = true;
                     }
+                } else if (l.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                    const prefetchUri = l.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim().replace(/^"(.*)"$/, '$1');
+                    if (prefetchUri) {
+                        targetUri = prefetchUri;
+                    }
+                } else if (l.startsWith('#EXT-X-PART:') || l.startsWith('#EXT-X-PRELOAD-HINT:')) {
+                    const m = l.match(/URI="([^"]+)"/);
+                    if (m && m[1]) {
+                        targetUri = m[1];
+                    }
                 }
                 if (!targetUri) continue;
                 let fullUri = targetUri;
@@ -3697,30 +5118,30 @@
                 const fullNoQ = fullUri.split('?')[0];
                 if (hasCodecMap) {
                     if (isAbsoluteTarget) {
-                        SegmentCodecByUrl.set(targetUri, codecsValue);
-                        SegmentCodecByUrl.set(targetNoQ, codecsValue);
+                        lruMapSet(SegmentCodecByUrl, targetUri, codecsValue);
+                        lruMapSet(SegmentCodecByUrl, targetNoQ, codecsValue);
                     }
-                    SegmentCodecByUrl.set(fullUri, codecsValue);
-                    SegmentCodecByUrl.set(fullNoQ, codecsValue);
+                    lruMapSet(SegmentCodecByUrl, fullUri, codecsValue);
+                    lruMapSet(SegmentCodecByUrl, fullNoQ, codecsValue);
                 }
                 if (hasChannelMap) {
                     if (isAbsoluteTarget) {
-                        SegmentChannelByUrl.set(targetUri, streamInfo.ChannelName);
-                        SegmentChannelByUrl.set(targetNoQ, streamInfo.ChannelName);
+                        lruMapSet(SegmentChannelByUrl, targetUri, streamInfo.ChannelName);
+                        lruMapSet(SegmentChannelByUrl, targetNoQ, streamInfo.ChannelName);
                     }
-                    SegmentChannelByUrl.set(fullUri, streamInfo.ChannelName);
-                    SegmentChannelByUrl.set(fullNoQ, streamInfo.ChannelName);
+                    lruMapSet(SegmentChannelByUrl, fullUri, streamInfo.ChannelName);
+                    lruMapSet(SegmentChannelByUrl, fullNoQ, streamInfo.ChannelName);
                 }
                 if (canRegisterLiveMaps && isMapLine && !/commercial|stitched|amazon|twitch-ad|ad-break/i.test(targetUri) && !/commercial|stitched|amazon|twitch-ad|ad-break/i.test(fullUri)) {
                     const isKnownAdMap = (typeof AdInitMapCache !== 'undefined' && (AdInitMapCache.has(targetUri) || AdInitMapCache.has(targetNoQ) || AdInitMapCache.has(fullUri) || AdInitMapCache.has(fullNoQ))) ||
                         (typeof AdSegmentCache !== 'undefined' && (AdSegmentCache.has(targetUri) || AdSegmentCache.has(targetNoQ) || AdSegmentCache.has(fullUri) || AdSegmentCache.has(fullNoQ)));
                     if (!isKnownAdMap) {
                         if (isAbsoluteTarget) {
-                            LiveInitMapCache.add(targetUri);
-                            LiveInitMapCache.add(targetNoQ);
+                            lruSetAdd(LiveInitMapCache, targetUri);
+                            lruSetAdd(LiveInitMapCache, targetNoQ);
                         }
-                        LiveInitMapCache.add(fullUri);
-                        LiveInitMapCache.add(fullNoQ);
+                        lruSetAdd(LiveInitMapCache, fullUri);
+                        lruSetAdd(LiveInitMapCache, fullNoQ);
                     }
                 }
             }
@@ -3772,14 +5193,29 @@
                 syntheticDiscSeqs: new Set(),
                 slidOutSyntheticDiscOffset: 0,
                 lastOutMediaSeq: -1,
+                minOutMediaSeq: -1,
+                lastMonotonicPlaylist: null,
+                returnedCachedMonotonic: false,
                 lastOutDiscSeq: -1,
                 lastOutMaxDsn: -1,
-                hasObservedNativeDiscontinuity: false
+                hasObservedNativeDiscontinuity: false,
+                sourceContainer: sourceContainer || null,
+                emittedSegmentDsn: new Map(),
+                emittedDsnBySeq: new Map()
             };
             streamInfo.variantStates.set(variantBaseUrl, variantState);
             while (streamInfo.variantStates.size > 20) {
                 streamInfo.variantStates.delete(streamInfo.variantStates.keys().next().value);
             }
+        }
+        if (!variantState.emittedSegmentDsn) variantState.emittedSegmentDsn = new Map();
+        if (!variantState.emittedDsnBySeq) variantState.emittedDsnBySeq = new Map();
+        if (sourceContainer) {
+            if (sourceContainer === 'ts') {
+                variantState.lastLiveMapTag = null;
+                variantState.nativeSourceMapTag = null;
+            }
+            variantState.sourceContainer = sourceContainer;
         }
         const detectPlaylistRollType = (playlistBody) => {
             if (!playlistBody || typeof playlistBody !== 'string') return null;
@@ -3840,49 +5276,82 @@
             );
             if (typeof vState.lastOutMediaSeq === 'number' && vState.lastOutMediaSeq >= 0 && rawMediaSeq < vState.lastOutMediaSeq) {
                 if (vState.syntheticDiscSeqs) vState.syntheticDiscSeqs.clear();
+                if (vState.emittedSegmentDsn) vState.emittedSegmentDsn.clear();
+                if (vState.emittedDsnBySeq) vState.emittedDsnBySeq.clear();
                 vState.slidOutSyntheticDiscOffset = Math.max(0, prevMaxDsn - rawDiscSeq);
                 vState.hasObservedNativeDiscontinuity = false;
             }
+
+            const segInsertIndices = [];
+            let prevSegEnd = -1;
+            for (let idx = 0; idx < lines.length; idx++) {
+                const trimmed = lines[idx].trim();
+                if (!trimmed) continue;
+                if (!trimmed.startsWith('#')) {
+                    prevSegEnd = idx;
+                    continue;
+                }
+                if (!trimmed.startsWith('#EXTINF:')) continue;
+                let start = idx;
+                while (start > prevSegEnd + 1 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DATERANGE:|BITRATE:|PART:|GAP$|DISCONTINUITY$)/.test(lines[start - 1].trim())) start--;
+                let end = idx + 1;
+                while (end < lines.length && (!lines[end].trim() || lines[end].trim().startsWith('#'))) end++;
+                if (end < lines.length) {
+                    segInsertIndices.push({ start, scanStart: prevSegEnd + 1, extinfIdx: idx, end, segLine: lines[end].trim() });
+                }
+            }
+            const lookupSegPrevDsn = (segSeq, segLine) => {
+                if (vState.emittedSegmentDsn && segLine) {
+                    if (vState.emittedSegmentDsn.has(segLine)) return vState.emittedSegmentDsn.get(segLine);
+                    try {
+                        const full = new URL(segLine, url || 'https://www.twitch.tv').href;
+                        if (vState.emittedSegmentDsn.has(full)) return vState.emittedSegmentDsn.get(full);
+                    } catch (e) {}
+                }
+                if (mediaSeqIdx !== -1 && typeof segSeq === 'number' && vState.emittedDsnBySeq && vState.emittedDsnBySeq.has(segSeq)) {
+                    return vState.emittedDsnBySeq.get(segSeq);
+                }
+                return undefined;
+            };
+
+            // Step 1: Fold any slid-out synthetic discontinuities (trackedSeq < rawMediaSeq) BEFORE evaluating
+            // transitionedFromAd so we never double-count a folded discontinuity into both DISC-SEQ and inline #EXT-X-DISCONTINUITY.
+            if (vState.syntheticDiscSeqs && vState.syntheticDiscSeqs.size > 0) {
+                const headInfo = segInsertIndices[0];
+                const headPrevDsn = headInfo ? lookupSegPrevDsn(rawMediaSeq, headInfo.segLine) : undefined;
+                const headHasNativeDisc = headInfo ? lines.slice(headInfo.scanStart, headInfo.end).some(l => l.trim() === '#EXT-X-DISCONTINUITY') : false;
+                for (const trackedSeq of Array.from(vState.syntheticDiscSeqs)) {
+                    if (trackedSeq < rawMediaSeq) {
+                        vState.syntheticDiscSeqs.delete(trackedSeq);
+                        const projectedHeadDsn = rawDiscSeq + (vState.slidOutSyntheticDiscOffset || 0) + (headHasNativeDisc ? 1 : 0);
+                        if (headPrevDsn === undefined || projectedHeadDsn < headPrevDsn) {
+                            vState.slidOutSyntheticDiscOffset = (vState.slidOutSyntheticDiscOffset || 0) + 1;
+                        }
+                    }
+                }
+            }
+
+            // Step 2: Only inject a fresh ad->live transition discontinuity if the post-fold base DISC-SEQ
+            // has not already advanced past the previous poll's max DSN.
             if (transitionedFromAd && (rawDiscSeq + (vState.slidOutSyntheticDiscOffset || 0)) <= prevMaxDsn) {
                 if (!vState.syntheticDiscSeqs) vState.syntheticDiscSeqs = new Set();
                 vState.syntheticDiscSeqs.add(rawMediaSeq);
             }
 
+            // Step 3: Emit any remaining in-window synthetic discontinuities (respecting upstream head folding).
             if (vState.syntheticDiscSeqs && vState.syntheticDiscSeqs.size > 0) {
-                const segInsertIndices = [];
-                let prevSegEnd = -1;
-                for (let idx = 0; idx < lines.length; idx++) {
-                    const trimmed = lines[idx].trim();
-                    if (!trimmed) continue;
-                    if (!trimmed.startsWith('#')) {
-                        prevSegEnd = idx;
-                        continue;
-                    }
-                    if (!trimmed.startsWith('#EXTINF:')) continue;
-                    let start = idx;
-                    while (start > prevSegEnd + 1 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DATERANGE:|BITRATE:|PART:|GAP$|DISCONTINUITY$)/.test(lines[start - 1].trim())) start--;
-                    let end = idx + 1;
-                    while (end < lines.length && (!lines[end].trim() || lines[end].trim().startsWith('#'))) end++;
-                    if (end < lines.length) {
-                        segInsertIndices.push({ start, scanStart: prevSegEnd + 1, extinfIdx: idx, end });
-                    }
-                }
                 for (let segIdx = segInsertIndices.length - 1; segIdx >= 0; segIdx--) {
                     const segSeq = rawMediaSeq + segIdx;
                     if (vState.syntheticDiscSeqs.has(segSeq)) {
                         const info = segInsertIndices[segIdx];
                         const hasDisc = lines.slice(info.scanStart, info.end).some(l => l.trim() === '#EXT-X-DISCONTINUITY');
-                        if (!hasDisc) {
-                            lines.splice(info.start, 0, '#EXT-X-DISCONTINUITY');
-                        } else {
+                        const prevSegDsn = segIdx === 0 ? lookupSegPrevDsn(segSeq, info.segLine) : undefined;
+                        const foldedAtHead = segIdx === 0 && prevSegDsn !== undefined && (rawDiscSeq + (vState.slidOutSyntheticDiscOffset || 0)) >= prevSegDsn;
+                        if (hasDisc || foldedAtHead) {
                             vState.syntheticDiscSeqs.delete(segSeq);
+                        } else {
+                            lines.splice(info.start, 0, '#EXT-X-DISCONTINUITY');
                         }
-                    }
-                }
-                for (const trackedSeq of Array.from(vState.syntheticDiscSeqs)) {
-                    if (trackedSeq < rawMediaSeq) {
-                        vState.syntheticDiscSeqs.delete(trackedSeq);
-                        vState.slidOutSyntheticDiscOffset = (vState.slidOutSyntheticDiscOffset || 0) + 1;
                     }
                 }
             }
@@ -3908,20 +5377,138 @@
                     }
                 }
             }
+            const nextEmittedDsn = new Map();
+            const nextEmittedDsnBySeq = new Map();
             let inlineDiscCount = 0;
+            let runningDsn = rawDiscSeq + delta;
+            let emittedSegIndex = 0;
             for (let idx = 0; idx < lines.length; idx++) {
-                if (lines[idx].trim() === '#EXT-X-DISCONTINUITY') inlineDiscCount++;
+                const tr = lines[idx].trim();
+                if (tr === '#EXT-X-DISCONTINUITY') {
+                    inlineDiscCount++;
+                    runningDsn++;
+                } else if (tr && !tr.startsWith('#')) {
+                    nextEmittedDsn.set(tr, runningDsn);
+                    try {
+                        nextEmittedDsn.set(new URL(tr, url || 'https://www.twitch.tv').href, runningDsn);
+                    } catch (e) {}
+                    if (mediaSeqIdx !== -1) {
+                        nextEmittedDsnBySeq.set(rawMediaSeq + emittedSegIndex, runningDsn);
+                    }
+                    emittedSegIndex++;
+                }
             }
+            vState.emittedSegmentDsn = nextEmittedDsn;
+            vState.emittedDsnBySeq = nextEmittedDsnBySeq;
             vState.lastOutDiscSeq = rawDiscSeq + delta;
             vState.lastOutMaxDsn = rawDiscSeq + delta + inlineDiscCount;
             return lines.join('\n');
+        };
+        const enforceCleanPlaylistMonotonicity = (playlistBody, vState, transitionedFromAd = false) => {
+            if (!playlistBody || !vState) return playlistBody;
+            vState.returnedCachedMonotonic = false;
+            const lines = playlistBody.replaceAll('\r', '').split('\n');
+            // Strip any orphan trailing #EXT-X-DISCONTINUITY / #EXT-X-MAP after final segment URI
+            let lastMediaIdx = -1;
+            for (let idx = lines.length - 1; idx >= 0; idx--) {
+                const tr = lines[idx].trim();
+                if (tr && !tr.startsWith('#')) {
+                    lastMediaIdx = idx;
+                    break;
+                }
+            }
+            if (lastMediaIdx >= 0) {
+                for (let idx = lines.length - 1; idx > lastMediaIdx; idx--) {
+                    const tr = lines[idx].trim();
+                    if (tr === '#EXT-X-DISCONTINUITY' || tr.startsWith('#EXT-X-MAP:')) {
+                        lines.splice(idx, 1);
+                    }
+                }
+            }
+            const mediaSeqIdx = lines.findIndex(l => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+            if (mediaSeqIdx === -1) return lines.join('\n');
+            const rawMediaSeq = parseInt(lines[mediaSeqIdx].split(':')[1], 10);
+            if (isNaN(rawMediaSeq) || rawMediaSeq < 0) return lines.join('\n');
+            // Never return a stale AD playlist when real clean LIVE segments resume after an ad break.
+            if (transitionedFromAd) {
+                vState.minOutMediaSeq = rawMediaSeq;
+                vState.lastMonotonicPlaylist = null;
+                return lines.join('\n');
+            }
+            const minSeq = typeof vState.minOutMediaSeq === 'number' ? vState.minOutMediaSeq : -1;
+            if (minSeq < 0 || rawMediaSeq >= minSeq) {
+                return lines.join('\n');
+            }
+            if ((minSeq - rawMediaSeq) > 100) {
+                vState.minOutMediaSeq = rawMediaSeq;
+                vState.lastMonotonicPlaylist = null;
+                return lines.join('\n');
+            }
+            // Locate segment boundaries to trim stale leading segments < minSeq
+            const segRanges = [];
+            let prevEnd = -1;
+            for (let idx = 0; idx < lines.length; idx++) {
+                const tr = lines[idx].trim();
+                if (!tr.startsWith('#EXTINF:')) continue;
+                let start = idx;
+                while (start > prevEnd + 1 && /^#EXT-X-(?:MAP:|KEY:|PROGRAM-DATE-TIME:|BYTERANGE:|DATERANGE:|BITRATE:|PART:|GAP$|DISCONTINUITY$)/.test(lines[start - 1].trim())) start--;
+                let end = idx + 1;
+                while (end < lines.length && (!lines[end].trim() || lines[end].trim().startsWith('#'))) end++;
+                if (end < lines.length) {
+                    segRanges.push({ start, end });
+                    prevEnd = end;
+                }
+            }
+            const dropCount = minSeq - rawMediaSeq;
+            if (dropCount >= segRanges.length) {
+                if (vState.lastMonotonicPlaylist) {
+                    vState.returnedCachedMonotonic = true;
+                    return vState.lastMonotonicPlaylist;
+                }
+                return lines.join('\n');
+            }
+            let removedDiscs = 0;
+            let lastDroppedMap = null;
+            const cutStart = segRanges[0].start;
+            const cutEnd = segRanges[dropCount - 1].end;
+            for (let idx = cutStart; idx <= cutEnd; idx++) {
+                const tr = lines[idx].trim();
+                if (tr === '#EXT-X-DISCONTINUITY') removedDiscs++;
+                else if (tr.startsWith('#EXT-X-MAP:')) lastDroppedMap = lines[idx];
+            }
+            const nextLines = [...lines.slice(0, cutStart), ...lines.slice(cutEnd + 1)];
+            const nextMediaIdx = nextLines.findIndex(l => l.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+            if (nextMediaIdx !== -1) {
+                nextLines[nextMediaIdx] = `#EXT-X-MEDIA-SEQUENCE:${minSeq}`;
+            }
+            if (removedDiscs > 0) {
+                const discIdx = nextLines.findIndex(l => l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:'));
+                if (discIdx !== -1) {
+                    const curDisc = parseInt(nextLines[discIdx].split(':')[1], 10);
+                    nextLines[discIdx] = `#EXT-X-DISCONTINUITY-SEQUENCE:${(isNaN(curDisc) ? 0 : curDisc) + removedDiscs}`;
+                } else if (nextMediaIdx !== -1) {
+                    nextLines.splice(nextMediaIdx + 1, 0, `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscs}`);
+                }
+            }
+            if (lastDroppedMap) {
+                const firstExtinf = nextLines.findIndex(l => l.startsWith('#EXTINF:'));
+                if (firstExtinf !== -1 && !nextLines.slice(0, firstExtinf).some(l => l.startsWith('#EXT-X-MAP:'))) {
+                    nextLines.splice(firstExtinf, 0, lastDroppedMap);
+                }
+            }
+            return nextLines.join('\n');
         };
         const previousBackupPlayerType = variantState.activeBackupPlayerType;
         const setVariantBackupPlayerType = (val) => {
             if (variantState.activeBackupPlayerType !== val) {
                 if (variantState.syntheticDiscSeqs) variantState.syntheticDiscSeqs.clear();
+                if (variantState.emittedSegmentDsn) variantState.emittedSegmentDsn.clear();
+                if (variantState.emittedDsnBySeq) variantState.emittedDsnBySeq.clear();
                 variantState.slidOutSyntheticDiscOffset = 0;
                 variantState.lastOutMediaSeq = -1;
+                variantState.minOutMediaSeq = -1;
+                variantState.lastMonotonicPlaylist = null;
+                variantState.returnedCachedMonotonic = false;
                 variantState.lastOutDiscSeq = -1;
                 variantState.lastOutMaxDsn = -1;
                 variantState.lastSegmentType = null;
@@ -3935,13 +5522,29 @@
             : null;
         const originalPlaylist = textStr;
 
-        const hasNonLiveSegment = /#EXTINF:[0-9.]+,(?:stitched[^,]*|commercial|ad\b|amazon(?:\||$|\b))/i.test(textStr);
-        const haveAdTags = textStr.includes(AdSignifier) ||
-            textStr.includes('#EXT-X-CUE-OUT') ||
-            /#EXT-X-DATERANGE:[^\r\n]*(?:(?:CLASS|ID)="[^"]*\b(?:ad|ads|commercial|preroll|midroll|postroll|adbreak)\b|SCTE35-)/i.test(textStr) ||
-            textStr.includes('X-TV-TWITCH-AD') ||
-            hasNonLiveSegment ||
-            SimulatedAdsDepth > 0;
+        const haveAdTags = (typeof playlistHasAdTags === 'function')
+            ? playlistHasAdTags(textStr)
+            : (textStr.includes(AdSignifier) ||
+                textStr.includes('#EXT-X-CUE-OUT') ||
+                /#EXT-X-DATERANGE:[^\r\n]*(?:(?:CLASS|ID)="[^"]*\b(?:ad|ads|commercial|preroll|midroll|postroll|adbreak)\b|SCTE35-)/i.test(textStr) ||
+                textStr.includes('X-TV-TWITCH-AD') ||
+                /#EXTINF:[0-9.]+,(?:stitched[^,]*|commercial|ad\b|amazon(?:\||$|\b))/i.test(textStr) ||
+                SimulatedAdsDepth > 0);
+
+        const requestedHeight = Number((variantInfo?.Resolution || '').split('x')[1]) || 0;
+        const isHighResOrNextGenCodec = requestedHeight > 1080 || /hev1|hvc1|av01/i.test(activeCodecs || '');
+        if (!haveAdTags && isHighResOrNextGenCodec) {
+            streamInfo.highResSwapDeclined = false;
+            streamInfo.highResSwapDeclinedUntil = 0;
+        }
+        const isHighResSwapCooldownActive = Boolean(streamInfo.highResSwapDeclinedUntil && Date.now() < streamInfo.highResSwapDeclinedUntil);
+        const shouldSwapHighResToClean = Boolean(
+            haveAdTags &&
+            streamInfo.proactiveHighResProfile &&
+            isHighResOrNextGenCodec &&
+            !streamInfo.highResSwapDeclined &&
+            !isHighResSwapCooldownActive
+        );
 
         const hasPendingDiscontinuities = streamInfo.discontinuitySegments && streamInfo.discontinuitySegments.size > 0;
 
@@ -4002,6 +5605,47 @@
             const resolveBackupForPoll = async () => {
                 if (retainedBackup) return retainedBackup;
                 if (!haveAdTags) return null;
+                if (shouldSwapHighResToClean) {
+                    // Hybrid >1080p/HEVC/AV1 ad-break swap: skip doomed 20-profile backup probe,
+                    // ask main thread to swap temporarily to clean anonymous <=1080p AVC, and poll
+                    // this high-res playlist in the background until 2 consecutive polls are ad-free.
+                    if (typeof self !== 'undefined' && typeof self._startHighResCleanPoll === 'function') {
+                        self._startHighResCleanPoll(streamInfo, url, realFetch);
+                    }
+                    const nowMs = Date.now();
+                    if (!streamInfo.lastHighResSwapSentAt || (nowMs - streamInfo.lastHighResSwapSentAt) >= 3000) {
+                        streamInfo.lastHighResSwapSentAt = nowMs;
+                        streamInfo.highResSwapActive = true;
+                        if (typeof postMessage === 'function') {
+                            postMessage({
+                                key: 'SwapToCleanQuality',
+                                channel: streamInfo.ChannelName || '',
+                                highResUrl: url,
+                                cleanHint: streamInfo.cleanAnonHint || null
+                            });
+                        }
+                    }
+                    return null;
+                }
+                if (streamInfo.proactiveHighResProfile && isHighResOrNextGenCodec) {
+                    // Anonymous backup profiles are capped at <=1080p AVC; never block the 2.0s
+                    // high-res HLS playlist cadence synchronously when swap is declined or cooling down.
+                    const hasCachedHighResBackup = Boolean(streamInfo.backupVariants && (renditionKey ? streamInfo.backupVariants.has(renditionKey) : streamInfo.backupVariants.size > 0));
+                    if (hasCachedHighResBackup) {
+                        return await fetchBackupPlaylist(streamInfo, url, realFetch, true);
+                    }
+                    const pendingHighRes = (renditionKey && streamInfo.backupPendingByRendition)
+                        ? streamInfo.backupPendingByRendition.get(renditionKey)
+                        : streamInfo.backupPending;
+                    const retryAfterHighRes = Math.max(
+                        (renditionKey && streamInfo.backupRetryAfterByRendition) ? (streamInfo.backupRetryAfterByRendition.get(renditionKey) || 0) : (streamInfo.backupRetryAfter || 0),
+                        streamInfo.allBackupsAdvertisingUntil || 0
+                    );
+                    if (!pendingHighRes && (!retryAfterHighRes || Date.now() >= retryAfterHighRes)) {
+                        Promise.resolve().then(() => fetchBackupPlaylist(streamInfo, url, realFetch)).catch(() => null);
+                    }
+                    return null;
+                }
                 const hasCachedBackup = Boolean(streamInfo.backupVariants && (renditionKey ? streamInfo.backupVariants.has(renditionKey) : streamInfo.backupVariants.size > 0));
                 const pendingForRendition = (renditionKey && streamInfo.backupPendingByRendition)
                     ? streamInfo.backupPendingByRendition.get(renditionKey)
@@ -4076,10 +5720,24 @@
         if (!haveAdTags && !retainedBackup) {
             setVariantBackupPlayerType(null);
             if (!isVod && textStr.includes('#EXTINF:')) {
+                const needsNeutralRestoreDisc = Boolean(
+                    streamInfo.ChannelName &&
+                    typeof self !== 'undefined' &&
+                    typeof self._consumePendingDiscontinuityReset === 'function' &&
+                    self._consumePendingDiscontinuityReset(streamInfo.ChannelName)
+                );
                 const transitionedFromAdOnSameSource = (previousBackupPlayerType === variantState.activeBackupPlayerType) &&
-                    variantState.lastSegmentType === 'ad';
+                    (variantState.lastSegmentType === 'ad' || needsNeutralRestoreDisc);
+                if (transitionedFromAdOnSameSource && typeof self !== 'undefined' && typeof self._noteLiveDiscontinuityReset === 'function' && streamInfo.ChannelName) {
+                    self._noteLiveDiscontinuityReset(streamInfo.ChannelName);
+                }
                 if (!hasPendingDiscontinuities) {
-                    textStr = applyPersistentSyntheticDiscontinuity(textStr, variantState, transitionedFromAdOnSameSource);
+                    textStr = enforceCleanPlaylistMonotonicity(textStr, variantState, transitionedFromAdOnSameSource);
+                    if (!variantState.returnedCachedMonotonic) {
+                        textStr = applyPersistentSyntheticDiscontinuity(textStr, variantState, transitionedFromAdOnSameSource);
+                    }
+                } else if (needsNeutralRestoreDisc) {
+                    textStr = applyPersistentSyntheticDiscontinuity(textStr, variantState, true);
                 }
                 variantState.lastSegmentType = 'live';
                 streamInfo.lastSegmentType = 'live';
@@ -4097,9 +5755,24 @@
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments
         });
-        textStr = stabilizeSourceBoundary(textStr, url, streamInfo,
-            previousBackupPlayerType !== variantState.activeBackupPlayerType);
+        const sourceSwitched = previousBackupPlayerType !== variantState.activeBackupPlayerType;
+        if (sourceSwitched && typeof self !== 'undefined' && typeof self._noteLiveDiscontinuityReset === 'function' && streamInfo.ChannelName) {
+            self._noteLiveDiscontinuityReset(streamInfo.ChannelName);
+        }
+        if (!variantState.returnedCachedMonotonic) {
+            textStr = stabilizeSourceBoundary(textStr, url, streamInfo, sourceSwitched);
+        }
         const result = markAdGaps(textStr, url);
+        if (!variantState.returnedCachedMonotonic && result.includes('#EXTINF:')) {
+            const finalSeqMatch = result.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m);
+            if (finalSeqMatch) {
+                const finalSeq = parseInt(finalSeqMatch[1], 10);
+                if (!isNaN(finalSeq) && finalSeq >= 0) {
+                    variantState.minOutMediaSeq = Math.max(typeof variantState.minOutMediaSeq === 'number' ? variantState.minOutMediaSeq : -1, finalSeq);
+                    variantState.lastMonotonicPlaylist = result;
+                }
+            }
+        }
         registerPlaylistSegmentCodecs(
             result,
             activeCodecs,
@@ -4222,7 +5895,26 @@
         state.lastOutputMaxDsn = outDiscSeq + inlineDiscCount;
 
         // For fMP4 (CMAF) streams: couple #EXT-X-MAP with #EXT-X-DISCONTINUITY to avoid Error #3000 MSE decoder crashes
-        const isFmp4 = lines.some(l => l.includes('.mp4') || l.includes('.m4s') || l.startsWith('#EXT-X-MAP'));
+        // Never treat MPEG-TS (.ts) playlists as fMP4 or inject #EXT-X-MAP into them.
+        let hasFmp4MediaUrl = false;
+        let hasMapTag = false;
+        let hasTsSeg = false;
+        for (let idx = 0; idx < lines.length; idx++) {
+            const tr = lines[idx].trim();
+            if (!tr) continue;
+            if (tr.startsWith('#EXT-X-MAP:')) {
+                hasMapTag = true;
+            } else if (!tr.startsWith('#')) {
+                const cleanSeg = tr.split('?')[0].toLowerCase();
+                if (cleanSeg.endsWith('.mp4') || cleanSeg.endsWith('.m4s')) hasFmp4MediaUrl = true;
+                else if (cleanSeg.endsWith('.ts')) hasTsSeg = true;
+            }
+        }
+        const isFmp4 = (hasFmp4MediaUrl || hasMapTag) && !hasTsSeg;
+        if (hasTsSeg && !hasFmp4MediaUrl && variantState) {
+            variantState.lastLiveMapTag = null;
+            variantState.nativeSourceMapTag = null;
+        }
         if (isFmp4) {
             const isAdMapLine = (l) => {
                 if (!l || !l.startsWith('#EXT-X-MAP')) return true;
@@ -4438,12 +6130,40 @@
             if (!streamInfo.backupVariants) streamInfo.backupVariants = new Map();
             let adRejectedProfiles = 0;
             let nonThunderdomeMissingRendition = 0;
+            const detectContainer = (playlistBody) => {
+                let hasMap = false;
+                let hasFmp4 = false;
+                let hasTs = false;
+                const pLines = playlistBody.replaceAll('\r', '').split('\n');
+                for (let idx = 0; idx < pLines.length; idx++) {
+                    const tr = pLines[idx].trim();
+                    if (!tr) continue;
+                    if (tr.startsWith('#EXT-X-MAP:')) {
+                        hasMap = true;
+                    } else if (!tr.startsWith('#')) {
+                        const cleanSeg = tr.split('?')[0].toLowerCase();
+                        if (cleanSeg.endsWith('.mp4') || cleanSeg.endsWith('.m4s')) hasFmp4 = true;
+                        else if (cleanSeg.endsWith('.ts')) hasTs = true;
+                    }
+                }
+                if (hasTs && !hasFmp4) return 'ts';
+                if (hasFmp4 || hasMap) return 'fmp4';
+                return null;
+            };
+            const expectedContainer = (streamInfo.variantStates && streamInfo.variantStates.get(baseUrl)?.sourceContainer) ||
+                (streamInfo.containerByVariant && streamInfo.containerByVariant.get(baseUrl)) ||
+                (streamInfo.isFmp4 === true ? 'fmp4' : (streamInfo.isFmp4 === false ? 'ts' : null));
             const readMedia = async (mediaUrl, signal, issueReporter = reportIssue) => {
                 const mediaResponse = await realFetch(mediaUrl.href, {signal});
                 if (!mediaResponse.ok) {issueReporter('media-http-' + mediaResponse.status); return { playlist: null, rejectedForAds: false };}
                 const playlist = await mediaResponse.text();
                 if (!playlist.startsWith('#EXTM3U') || !playlist.includes('#EXTINF:')) {
                     issueReporter('media-invalid-format');
+                    return { playlist: null, rejectedForAds: false };
+                }
+                const candidateContainer = detectContainer(playlist);
+                if (expectedContainer && candidateContainer && expectedContainer !== candidateContainer) {
+                    issueReporter('media-container-mismatch:' + expectedContainer + '->' + candidateContainer);
                     return { playlist: null, rejectedForAds: false };
                 }
                 const adMarkers = [
@@ -4459,7 +6179,12 @@
                     return { playlist: null, rejectedForAds: true };
                 }
                 const normalizedPlaylist = playlist.split('\n').map(line => {
-                    if (line.trim() && !line.startsWith('#')) return new URL(line.trim(), mediaUrl).href;
+                    const trimmed = line.trim();
+                    if (trimmed && !trimmed.startsWith('#')) return new URL(trimmed, mediaUrl).href;
+                    if (trimmed.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                        const prefetchUri = trimmed.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim().replace(/^"(.*)"$/, '$1');
+                        if (prefetchUri) return '#EXT-X-TWITCH-PREFETCH:' + new URL(prefetchUri, mediaUrl).href;
+                    }
                     return line.replace(/URI="([^"]+)"/g, (_, uri) => 'URI="' + new URL(uri, mediaUrl).href + '"');
                 }).join('\n');
                 return { playlist: normalizedPlaylist, rejectedForAds: false };
@@ -4954,22 +6679,556 @@
         };
     }
 
+    function createHighResQualitySwapController({
+        getPlayerAndState: getPlayerFn,
+        isEnabled,
+        isDvrActive,
+        postWorkerMessage,
+        getVideoQualityStorage,
+        setVideoQualityStorage,
+        onSwapped,
+        report
+    }) {
+        let activeSwap = null;
+        let pendingSwap = null;
+        let pendingTimer = null;
+        let coldStartGuardTimer = null;
+        const nonStreamRoutes = ['/directory', '/settings', '/subscriptions', '/drops', '/wallet', '/friends', '/messages', '/inventory', '/videos', '/search'];
+
+        const clearPendingTimer = () => {
+            if (pendingTimer !== null && typeof clearTimeout === 'function') {
+                clearTimeout(pendingTimer);
+            }
+            pendingTimer = null;
+        };
+
+        const clearPendingSwap = () => {
+            clearPendingTimer();
+            pendingSwap = null;
+        };
+
+        const clearColdStartGuardTimer = () => {
+            if (coldStartGuardTimer !== null && typeof clearTimeout === 'function') {
+                clearTimeout(coldStartGuardTimer);
+            }
+            coldStartGuardTimer = null;
+        };
+
+        const getRoutePathname = () => {
+            try {
+                return (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string')
+                    ? window.location.pathname
+                    : '';
+            } catch {
+                return '';
+            }
+        };
+
+        const isNonStreamLocation = () => {
+            const pathname = getRoutePathname();
+            return Boolean(pathname && nonStreamRoutes.some(r => pathname.startsWith(r)));
+        };
+
+        const getRouteChannel = () => {
+            const pathname = getRoutePathname();
+            if (!pathname || nonStreamRoutes.some(r => pathname.startsWith(r))) return '';
+            const seg = pathname.split('/').filter(Boolean)[0] || '';
+            return seg ? seg.toLowerCase() : '';
+        };
+
+        const getCurrentChannel = (player) => {
+            const path = player?.core?.state?.path;
+            if (!path) return '';
+            try {
+                return (new URL(path).pathname.match(/\/channel\/hls\/([^/]+)\.m3u8$/)?.[1] || '').toLowerCase();
+            } catch {
+                return '';
+            }
+        };
+
+        const isHighResQuality = (q) => Boolean(
+            q && (
+                (Number(q.height) || 0) > 1080 ||
+                (typeof q.codecs === 'string' && /hev1|hvc1|av01/i.test(q.codecs)) ||
+                (typeof q.name === 'string' && /1440|2160|4k/i.test(q.name))
+            )
+        );
+
+        const isUnsettledQuality = (q) => !q || (
+            (Number(q.height) || 0) <= 0 &&
+            !(typeof q.codecs === 'string' && q.codecs.trim()) &&
+            (!q.name || /^auto$/i.test(String(q.name).trim()))
+        );
+
+        const pickHighestHighResQuality = (qualities) => {
+            if (!Array.isArray(qualities) || qualities.length === 0) return null;
+            const highCandidates = qualities.filter(isHighResQuality);
+            if (highCandidates.length === 0) return null;
+            return [...highCandidates].sort((a, b) => {
+                const dh = (Number(b.height) || 0) - (Number(a.height) || 0);
+                if (dh !== 0) return dh;
+                const df = (Number(b.framerate) || 0) - (Number(a.framerate) || 0);
+                if (df !== 0) return df;
+                return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+            })[0] || null;
+        };
+
+        const qualityFingerprint = (q) => q ? [
+            q.name || '',
+            q.group || '',
+            Number(q.height) || 0,
+            Number(q.framerate) || 0,
+            q.codecs || ''
+        ].join('|') : '';
+
+        const pickBestCleanAnonQuality = (qualities, cleanHint) => {
+            if (!Array.isArray(qualities) || qualities.length === 0) return null;
+            const hintMaxHeight = Number(cleanHint?.maxHeight || cleanHint?.height) || 0;
+            const maxAllowedHeight = hintMaxHeight > 0 ? Math.min(1080, hintMaxHeight) : 1080;
+            const cleanCandidates = qualities.filter(q => {
+                if (!q) return false;
+                if (q.group === 'audio_only' || q.name === 'audio_only') return false;
+                const h = Number(q.height) || 0;
+                if (h <= 0 || h > maxAllowedHeight) return false;
+                if (typeof q.codecs === 'string' && /hev1|hvc1|av01/i.test(q.codecs)) return false;
+                return true;
+            });
+            if (cleanCandidates.length === 0) return null;
+            let pool = cleanCandidates;
+            if (cleanHint && Array.isArray(cleanHint.variantNames) && cleanHint.variantNames.length > 0) {
+                const hintSet = new Set(cleanHint.variantNames.map(v => String(v).toLowerCase()));
+                const hinted = cleanCandidates.filter(q =>
+                    (q.name && hintSet.has(String(q.name).toLowerCase())) ||
+                    (q.group && hintSet.has(String(q.group).toLowerCase()))
+                );
+                if (hinted.length > 0) pool = hinted;
+            }
+            const sorted = [...pool].sort((a, b) => {
+                const dh = (Number(b.height) || 0) - (Number(a.height) || 0);
+                if (dh !== 0) return dh;
+                const df = (Number(b.framerate) || 0) - (Number(a.framerate) || 0);
+                if (df !== 0) return df;
+                return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+            });
+            return sorted[0] || null;
+        };
+
+        const preserveVideoQualityStorage = (fn) => {
+            let before = null;
+            let hadRead = false;
+            try {
+                if (typeof getVideoQualityStorage === 'function') {
+                    before = getVideoQualityStorage();
+                    hadRead = true;
+                }
+            } catch {}
+            fn();
+            const restoreIfMutated = () => {
+                if (!hadRead || typeof setVideoQualityStorage !== 'function') return;
+                try {
+                    const after = getVideoQualityStorage();
+                    if (after !== before) {
+                        setVideoQualityStorage(before);
+                    }
+                } catch {}
+            };
+            restoreIfMutated();
+            if (hadRead && typeof Promise === 'function') {
+                Promise.resolve().then(restoreIfMutated).catch(() => {});
+            }
+        };
+
+        const resolveEffectiveWasAuto = (player, unsettledColdStart) => {
+            if (unsettledColdStart && typeof getVideoQualityStorage === 'function') {
+                try {
+                    const raw = getVideoQualityStorage();
+                    if (typeof raw === 'string' && raw.trim()) {
+                        const parsed = JSON.parse(raw);
+                        const def = typeof parsed?.default === 'string' ? parsed.default.trim() : '';
+                        if (def) {
+                            return /^auto$/i.test(def);
+                        }
+                    }
+                } catch {}
+            }
+            return Boolean(player?.isAutoQualityMode?.());
+        };
+
+        const enforceColdStartGuard = (playerArg) => {
+            if (!activeSwap || !activeSwap.coldStartGuardUntil) return false;
+            if (Date.now() >= activeSwap.coldStartGuardUntil) {
+                activeSwap.coldStartGuardUntil = 0;
+                clearColdStartGuardTimer();
+                return false;
+            }
+            if (!isEnabled() || isDvrActive()) return false;
+            const player = playerArg || getPlayerFn()?.player;
+            if (!player?.core || typeof player.setQuality !== 'function') return false;
+            if (getCurrentChannel(player) !== activeSwap.channel) return false;
+            const curQ = player.getQuality?.();
+            const curFp = qualityFingerprint(curQ);
+            if (!isHighResQuality(curQ) || curFp === activeSwap.swappedToFingerprint) return false;
+            const qualities = player.getQualities?.();
+            const reTarget = (Array.isArray(qualities) && qualities.find(q => q && qualityFingerprint(q) === activeSwap.swappedToFingerprint)) ||
+                activeSwap.swappedToQuality ||
+                null;
+            if (!reTarget) return false;
+            activeSwap.coldStartGuardUntil = 0;
+            clearColdStartGuardTimer();
+            preserveVideoQualityStorage(() => {
+                player.setQuality(reTarget);
+            });
+            report('highres-coldstart-guard-reapplied', `${curQ?.name || ''}->${reTarget.name}`);
+            return true;
+        };
+
+        const scheduleColdStartGuard = () => {
+            clearColdStartGuardTimer();
+            if (typeof setTimeout !== 'function') return;
+            const runCheck = () => {
+                coldStartGuardTimer = null;
+                if (!activeSwap || !activeSwap.coldStartGuardUntil || Date.now() >= activeSwap.coldStartGuardUntil) {
+                    if (activeSwap) activeSwap.coldStartGuardUntil = 0;
+                    return;
+                }
+                if (!enforceColdStartGuard(null) && activeSwap && activeSwap.coldStartGuardUntil > Date.now()) {
+                    const nextT = setTimeout(runCheck, 180);
+                    if (nextT && typeof nextT.unref === 'function') nextT.unref();
+                    coldStartGuardTimer = nextT;
+                }
+            };
+            const tid = setTimeout(runCheck, 150);
+            if (tid && typeof tid.unref === 'function') tid.unref();
+            coldStartGuardTimer = tid;
+        };
+
+        const enqueuePendingSwap = (channelName, cleanHint) => {
+            const nowMs = Date.now();
+            if (!pendingSwap || pendingSwap.channel !== channelName) {
+                pendingSwap = {
+                    channel: channelName,
+                    cleanHint: cleanHint || null,
+                    expiresAt: nowMs + 8000
+                };
+            } else if (cleanHint) {
+                pendingSwap.cleanHint = cleanHint;
+            }
+            if (pendingTimer === null && typeof setTimeout === 'function') {
+                const tid = setTimeout(flushPendingSwap, 60);
+                if (tid && typeof tid.unref === 'function') tid.unref();
+                pendingTimer = tid;
+            }
+        };
+
+        const flushPendingSwap = () => {
+            clearPendingTimer();
+            if (!pendingSwap) return false;
+            const currentPending = pendingSwap;
+            if (Date.now() >= currentPending.expiresAt) {
+                pendingSwap = null;
+                postWorkerMessage('HighResSwapDeclined', { channel: currentPending.channel, permanent: false });
+                return false;
+            }
+            return attemptSwap({ channel: currentPending.channel, cleanHint: currentPending.cleanHint });
+        };
+
+        const attemptSwap = ({ channel, cleanHint } = {}) => {
+            const reqChNorm = channel ? String(channel).toLowerCase() : '';
+            if (!isEnabled() || isDvrActive()) {
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: reqChNorm });
+                return false;
+            }
+            const current = getPlayerFn();
+            const player = current?.player;
+            const state = current?.state;
+            if (player && !player.core) {
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: reqChNorm });
+                return false;
+            }
+            const contentType = state?.props?.content?.type;
+            if ((contentType && contentType !== 'live') || isNonStreamLocation()) {
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: reqChNorm });
+                return false;
+            }
+            if (!player?.core || !contentType) {
+                if (reqChNorm) {
+                    const routeCh = getRouteChannel();
+                    if (routeCh && routeCh !== reqChNorm) {
+                        clearPendingSwap();
+                        postWorkerMessage('CancelHighResPoll', { channel: reqChNorm });
+                        return false;
+                    }
+                    enqueuePendingSwap(reqChNorm, cleanHint);
+                    return false;
+                }
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: reqChNorm });
+                return false;
+            }
+
+            const liveCh = getCurrentChannel(player);
+            const reqCh = reqChNorm || liveCh;
+            if (liveCh && reqCh && liveCh !== reqCh) {
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: reqCh });
+                return false;
+            }
+            if (!liveCh) {
+                if (reqCh) {
+                    const routeCh = getRouteChannel();
+                    if (routeCh && routeCh !== reqCh) {
+                        clearPendingSwap();
+                        postWorkerMessage('CancelHighResPoll', { channel: reqCh });
+                        return false;
+                    }
+                    enqueuePendingSwap(reqCh, cleanHint);
+                    return false;
+                }
+                clearPendingSwap();
+                postWorkerMessage('CancelHighResPoll', { channel: '' });
+                return false;
+            }
+
+            const curQ = player.getQuality?.();
+            const curFp = qualityFingerprint(curQ);
+            const qualities = player.getQualities?.();
+            if (activeSwap && activeSwap.channel === liveCh && curFp && curFp === activeSwap.swappedToFingerprint) {
+                clearPendingSwap();
+                return true;
+            }
+            if (!Array.isArray(qualities) || qualities.length === 0) {
+                enqueuePendingSwap(liveCh, cleanHint);
+                return false;
+            }
+            const unsettledColdStart = isUnsettledQuality(curQ);
+            const effectiveOriginalQ = unsettledColdStart ? pickHighestHighResQuality(qualities) : curQ;
+            if (!isHighResQuality(effectiveOriginalQ)) {
+                clearPendingSwap();
+                postWorkerMessage('HighResSwapDeclined', { channel: liveCh, permanent: unsettledColdStart });
+                return false;
+            }
+            const targetQ = pickBestCleanAnonQuality(qualities, cleanHint);
+            const targetFp = qualityFingerprint(targetQ);
+            const effectiveOriginalFp = qualityFingerprint(effectiveOriginalQ);
+            if (!targetQ || (targetFp && targetFp === effectiveOriginalFp) || typeof player.setQuality !== 'function') {
+                clearPendingSwap();
+                postWorkerMessage('HighResSwapDeclined', { channel: liveCh, permanent: true });
+                return false;
+            }
+
+            clearPendingSwap();
+            const nowMs = Date.now();
+            if (!activeSwap || activeSwap.channel !== liveCh) {
+                activeSwap = {
+                    channel: liveCh,
+                    wasAuto: resolveEffectiveWasAuto(player, unsettledColdStart),
+                    originalQualityName: effectiveOriginalQ.name,
+                    originalQualityGroup: effectiveOriginalQ.group || '',
+                    originalQualityHeight: Number(effectiveOriginalQ.height) || 0,
+                    originalQualityFramerate: Number(effectiveOriginalQ.framerate) || 0,
+                    originalQualityCodecs: effectiveOriginalQ.codecs || '',
+                    originalQualityFingerprint: effectiveOriginalFp,
+                    swappedToQuality: targetQ,
+                    swappedToName: targetQ.name,
+                    swappedToFingerprint: targetFp,
+                    swappedAt: nowMs,
+                    coldStartGuardUntil: unsettledColdStart ? (nowMs + 2500) : 0
+                };
+            } else {
+                activeSwap.swappedToQuality = targetQ;
+                activeSwap.swappedToName = targetQ.name;
+                activeSwap.swappedToFingerprint = targetFp;
+            }
+            preserveVideoQualityStorage(() => {
+                player.setQuality(targetQ);
+            });
+            if (unsettledColdStart) {
+                scheduleColdStartGuard();
+            }
+            if (typeof onSwapped === 'function') {
+                try { onSwapped(liveCh); } catch {}
+            }
+            report('highres-swap-to-clean', `${activeSwap.originalQualityName}(${activeSwap.originalQualityHeight}p)->${targetQ.name}(${targetQ.height || 0}p)`);
+            return true;
+        };
+
+        return {
+            getState() {
+                return activeSwap ? { ...activeSwap } : null;
+            },
+            reset() {
+                activeSwap = null;
+                clearPendingSwap();
+                clearColdStartGuardTimer();
+            },
+            handleSwapToClean(opts = {}) {
+                return attemptSwap(opts);
+            },
+            handleRestore({ channel, reason = 'ad-break-ended', allowWhenDisabled = false } = {}) {
+                const reqCh = channel ? String(channel).toLowerCase() : '';
+                if (pendingSwap && (!reqCh || pendingSwap.channel === reqCh)) {
+                    clearPendingSwap();
+                }
+                if (!activeSwap) return false;
+                const saved = activeSwap;
+                if (reqCh && saved.channel !== reqCh) return false;
+                clearColdStartGuardTimer();
+                if (!allowWhenDisabled && !isEnabled()) {
+                    activeSwap = null;
+                    return false;
+                }
+                const current = getPlayerFn();
+                const player = current?.player;
+                const state = current?.state;
+                if (!player?.core || state?.props?.content?.type !== 'live') {
+                    activeSwap = null;
+                    return false;
+                }
+                const liveCh = getCurrentChannel(player);
+                if (!liveCh || liveCh !== saved.channel) {
+                    activeSwap = null;
+                    return false;
+                }
+                const curQ = player.getQuality?.();
+                const curFp = qualityFingerprint(curQ);
+                const isNowAuto = Boolean(player.isAutoQualityMode?.());
+                const unsettledAutoOnDisable = Boolean(
+                    allowWhenDisabled && saved.wasAuto === true && !isNowAuto && curFp && curFp === saved.originalQualityFingerprint
+                );
+                // Respect manual user quality switches away from swappedTo quality (or manual re-enabling of Auto)
+                if (!unsettledAutoOnDisable && (!curQ || curFp !== saved.swappedToFingerprint || isNowAuto)) {
+                    activeSwap = null;
+                    report('highres-restore-skipped-user-override', curQ?.name || '');
+                    return false;
+                }
+                let restored = false;
+                if (saved.wasAuto === true && typeof player.setAutoQualityMode === 'function') {
+                    preserveVideoQualityStorage(() => {
+                        player.setAutoQualityMode(true);
+                    });
+                    restored = true;
+                } else {
+                    const qualities = player.getQualities?.();
+                    if (Array.isArray(qualities) && typeof player.setQuality === 'function') {
+                        const targetRestore = qualities.find(q => q && qualityFingerprint(q) === saved.originalQualityFingerprint) ||
+                            qualities.find(q => q && saved.originalQualityGroup && q.group === saved.originalQualityGroup && (Number(q.height) || 0) === saved.originalQualityHeight) ||
+                            qualities.find(q => q && (Number(q.height) || 0) === saved.originalQualityHeight && (Number(q.framerate) || 0) === saved.originalQualityFramerate && (!saved.originalQualityCodecs || q.codecs === saved.originalQualityCodecs)) ||
+                            qualities.find(q => q && q.name === saved.originalQualityName && (Number(q.height) || 0) === saved.originalQualityHeight);
+                        if (targetRestore) {
+                            preserveVideoQualityStorage(() => {
+                                player.setQuality(targetRestore);
+                            });
+                            restored = true;
+                        }
+                    }
+                }
+                activeSwap = null;
+                if (restored) {
+                    report('highres-restored', `${reason}:${saved.wasAuto ? 'auto' : saved.originalQualityName}`);
+                }
+                return restored;
+            },
+            handleCancelForNavigation() {
+                const hadSwap = Boolean(activeSwap || pendingSwap);
+                activeSwap = null;
+                clearPendingSwap();
+                clearColdStartGuardTimer();
+                if (hadSwap) {
+                    postWorkerMessage('CancelHighResPoll', {});
+                }
+            },
+            syncNavigation(isNonStreamRoute = false) {
+                if (isNonStreamRoute) {
+                    if (activeSwap || pendingSwap) {
+                        this.handleCancelForNavigation();
+                    }
+                    return;
+                }
+                if (pendingSwap) {
+                    flushPendingSwap();
+                    return;
+                }
+                if (!activeSwap) return;
+                const current = getPlayerFn();
+                const player = current?.player;
+                const state = current?.state;
+                if (!player?.core || state?.props?.content?.type !== 'live') {
+                    this.handleCancelForNavigation();
+                    return;
+                }
+                const liveCh = getCurrentChannel(player);
+                if (!liveCh || liveCh !== activeSwap.channel) {
+                    this.handleCancelForNavigation();
+                    return;
+                }
+                enforceColdStartGuard(player);
+            }
+        };
+    }
+
+    const highResQualitySwap = createHighResQualitySwapController({
+        getPlayerAndState,
+        isEnabled: () => AdBlockEnabled,
+        isDvrActive: () => typeof document !== 'undefined' && Boolean(document.querySelector?.('#dvr-vod-overlay')),
+        postWorkerMessage: postTwitchWorkerMessage,
+        getVideoQualityStorage: () => {
+            try { return typeof localStorage !== 'undefined' ? localStorage.getItem('video-quality') : null; } catch { return null; }
+        },
+        setVideoQualityStorage: (val) => {
+            try {
+                if (typeof localStorage === 'undefined') return;
+                if (val === null) localStorage.removeItem('video-quality');
+                else localStorage.setItem('video-quality', val);
+            } catch {}
+        },
+        onSwapped: (ch) => {
+            if (ch && typeof adRecovery !== 'undefined' && typeof adRecovery.noteGap === 'function') {
+                adRecovery.noteGap(ch);
+            }
+        },
+        report: (event, detail) => console.info('[TwitchAdBlocker Diagnostic]', event, detail || '')
+    });
+
     // Retry only a stalled live player after a positively identified blocked ad.
-    // New gap events do not reset the retry budget; decoded playback must resume first.
+    // New gap events do not reset the retry budget; decoded playback must resume continuously (>= 3s) first.
     function createAdRecoveryController({now, getSnapshot, reload, report}) {
         let pending = null;
         const budgets = new Map();
         const delays = [15000, 30000, 60000, 60000];
+        const isDetachedMseSnapshot = (snap) => {
+            if (!snap || snap.state !== 'Idle' || snap.readyState !== 0) return false;
+            if (snap.userPaused === true) return false;
+            const bufLen = typeof snap.bufferedLength === 'number' ? snap.bufferedLength : 0;
+            return bufLen === 0 && (snap.position || 0) === 0;
+        };
         return {
             noteGap(channel) {
+                const normChannel = channel ? String(channel).toLowerCase() : '';
+                if (!normChannel) return;
                 const snapshot = getSnapshot();
-                if (!snapshot || snapshot.channel !== channel || !snapshot.enabled || !snapshot.live) return;
-                if (pending?.channel === channel) return;
-                const key = channel + '|' + snapshot.route;
+                const snapChannel = snapshot?.channel ? String(snapshot.channel).toLowerCase() : '';
+                if (!snapshot || snapChannel !== normChannel || !snapshot.enabled || !snapshot.live) return;
+                if (pending?.channel === normChannel) return;
+                const key = normChannel + '|' + snapshot.route;
                 if (!budgets.has(key)) {
                     // Bound state when navigating through many different channels.
                     if (budgets.size >= 20) budgets.delete(budgets.keys().next().value);
-                    budgets.set(key, {key, channel, route:snapshot.route, attempt:0, next:now() + delays[0], position:snapshot.position, lastSyntheticAdvanceAt:0});
+                    budgets.set(key, {
+                        key,
+                        channel: normChannel,
+                        route: snapshot.route,
+                        attempt: 0,
+                        next: now() + delays[0],
+                        position: snapshot.position,
+                        lastSyntheticAdvanceAt: 0,
+                        liveAdvanceStartAt: 0,
+                        lastLiveAdvanceAt: 0,
+                        hadPriorPlayback: Boolean((snapshot.position || 0) > 0 || snapshot.readyState >= 2),
+                        detachedSince: isDetachedMseSnapshot(snapshot) ? now() : null
+                    });
                 }
                 pending = budgets.get(key);
             },
@@ -4979,35 +7238,81 @@
                 // Twitch temporarily removes its React player while setSrc recreates it.
                 // Missing state is not evidence of navigation or successful recovery.
                 if (!snapshot) return;
-                if (!snapshot.enabled || !snapshot.live || snapshot.channel !== pending.channel || snapshot.route !== pending.route) {
+                const snapChannel = snapshot.channel ? String(snapshot.channel).toLowerCase() : '';
+                if (!snapshot.enabled || !snapshot.live || snapChannel !== pending.channel || snapshot.route !== pending.route) {
                     pending = null;
                     return;
                 }
+                const currentTimeMs = now();
+                const isTerminalError = snapshot.state === 'Error';
+                if ((snapshot.position || 0) > 0 || snapshot.readyState >= 2) {
+                    pending.hadPriorPlayback = true;
+                }
+                const detachedNow = isDetachedMseSnapshot(snapshot);
+                if (detachedNow) {
+                    if (pending.detachedSince === null) pending.detachedSince = currentTimeMs;
+                } else {
+                    pending.detachedSince = null;
+                }
+                const isDeadDetachedMse = detachedNow && pending.detachedSince !== null && (currentTimeMs - pending.detachedSince) >= 5000;
+
                 if (snapshot.syntheticMedia) {
+                    pending.liveAdvanceStartAt = 0;
+                    pending.lastLiveAdvanceAt = 0;
                     if (snapshot.position > pending.position) {
                         pending.position = snapshot.position;
                         if (snapshot.readyState >= 2 && !snapshot.paused) {
-                            pending.lastSyntheticAdvanceAt = now();
+                            pending.lastSyntheticAdvanceAt = currentTimeMs;
                         }
                     }
-                } else if (snapshot.readyState >= 2 && !snapshot.paused) {
+                } else if (!isTerminalError && snapshot.readyState >= 2 && !snapshot.paused) {
                     if (snapshot.position > pending.position) {
-                        report('ad-recovery-playing');
-                        budgets.delete(pending.key);
-                        pending = null;
-                        return;
-                    }
-                    if (snapshot.position < pending.position) {
                         pending.position = snapshot.position;
+                        if (pending.liveAdvanceStartAt === 0) {
+                            pending.liveAdvanceStartAt = currentTimeMs;
+                        }
+                        pending.lastLiveAdvanceAt = currentTimeMs;
+                        if ((currentTimeMs - pending.liveAdvanceStartAt) >= 3000) {
+                            report('ad-recovery-playing');
+                            budgets.delete(pending.key);
+                            pending = null;
+                            return;
+                        }
+                    } else if (snapshot.position < pending.position) {
+                        pending.position = snapshot.position;
+                        pending.liveAdvanceStartAt = 0;
+                        pending.lastLiveAdvanceAt = 0;
+                    } else if (pending.liveAdvanceStartAt > 0 && pending.lastLiveAdvanceAt > 0 && (currentTimeMs - pending.lastLiveAdvanceAt) >= 1500) {
+                        // Playhead froze before completing 3s of continuous live playback
+                        pending.liveAdvanceStartAt = 0;
+                        pending.lastLiveAdvanceAt = 0;
                     }
+                } else {
+                    pending.liveAdvanceStartAt = 0;
+                    pending.lastLiveAdvanceAt = 0;
                 }
-                // Do not restart a paused, buffered video or interfere with DVR playback.
-                if (snapshot.dvr || snapshot.seeking || snapshot.readyState >= 2 || !['Idle', 'Error', 'Buffering'].includes(snapshot.state)) return;
-                if (pending.attempt >= delays.length || now() < pending.next) return;
-                if (snapshot.state !== 'Error' && pending.lastSyntheticAdvanceAt > 0 && now() - pending.lastSyntheticAdvanceAt < 5000) return;
+                // Do not restart a user-paused or buffered video or interfere with DVR playback,
+                // but never block recovery on terminal Error or dead detached MSE (Idle / readyState=0 / buffered=0 / t=0 / !userPaused).
+                if (snapshot.dvr) return;
+                if (!isTerminalError && snapshot.userPaused === true) return;
+                if (!isTerminalError && (snapshot.seeking || snapshot.readyState >= 2)) return;
+                if (!['Idle', 'Error', 'Buffering'].includes(snapshot.state)) return;
+                if (pending.attempt >= delays.length) return;
+                // Wait for the 5s detached persistence window before consuming an attempt on a detached MSE state,
+                // so a dead MSE triggers a real hardReset (setSrc) rather than wasting an attempt on gentle play().
+                if (detachedNow && !isDeadDetachedMse) return;
+                // After prior playback/synthetic frames drop straight into dead detached MSE (>= 5s), recover immediately on attempt 0
+                // without waiting out the full 15s cold-start delay.
+                const bypassInitialDelayForDetachedCrash = Boolean(
+                    isDeadDetachedMse && pending.attempt === 0 && (pending.hadPriorPlayback || pending.lastSyntheticAdvanceAt > 0)
+                );
+                if (!bypassInitialDelayForDetachedCrash && currentTimeMs < pending.next) return;
+                if (!isTerminalError && !isDeadDetachedMse && pending.lastSyntheticAdvanceAt > 0 && currentTimeMs - pending.lastSyntheticAdvanceAt < 5000) return;
                 pending.attempt++;
-                pending.next = now() + (delays[pending.attempt] || delays[delays.length - 1]);
-                try { reload(); report('ad-recovery-retry-' + pending.attempt); }
+                pending.next = currentTimeMs + (delays[pending.attempt] || delays[delays.length - 1]);
+                const hardReset = Boolean(isTerminalError || isDeadDetachedMse);
+                const reason = isTerminalError ? 'terminal-error' : (isDeadDetachedMse ? 'detached-mse' : 'buffering-stall');
+                try { reload({ hardReset, reason }); report('ad-recovery-retry-' + pending.attempt); }
                 catch { report('ad-recovery-reload-failed'); }
                 if (pending.attempt === delays.length) report('ad-recovery-retries-exhausted');
             }
@@ -5016,7 +7321,7 @@
 
     const adRecovery = createAdRecoveryController({
         now: () => Date.now(),
-        getSnapshot: () => {
+        getSnapshot: function getSnapshot() {
             if (typeof document === 'undefined') return null;
             const current = getPlayerAndState();
             const player = current?.player;
@@ -5027,15 +7332,41 @@
             let channel;
             try { channel = new URL(path).pathname.match(/\/channel\/hls\/([^/]+)\.m3u8$/)?.[1]; } catch {return null;}
             if (!channel || !current.state?.props?.content?.type) return null;
-            return {channel, route:window.location.pathname, enabled:AdBlockEnabled,
-                live:current.state?.props?.content?.type === 'live', state:player.getState?.(),
-                position:video.currentTime, readyState:video.readyState, paused:video.paused, seeking:video.seeking,
-                syntheticMedia:Boolean(isActivelyStrippingAds || (isServingNeutralMedia && (!neutralMediaChannel || neutralMediaChannel === channel.toLowerCase()))),
+            let bufferedLength = 0;
+            try { bufferedLength = video.buffered ? video.buffered.length : 0; } catch {}
+            const rawPaused = Boolean(player.isPaused?.() || player.core?.paused);
+            const isDetachedEmpty = video.readyState === 0 && bufferedLength === 0 && (video.currentTime || 0) === 0;
+            const chKey = channel.toLowerCase();
+            if (!getSnapshot._userPauseByChannel) getSnapshot._userPauseByChannel = Object.create(null);
+            if (video.readyState >= 2 || !rawPaused) {
+                getSnapshot._userPauseByChannel[chKey] = rawPaused;
+            }
+            // Twitch IVS sets player.isPaused()=true & core.paused=true when Error #3000 detaches MSE to Idle/rs=0/buf=0/t=0.
+            // Only treat a detached empty state as userPaused if the user explicitly paused while media was buffered
+            // and did not subsequently unpause.
+            const userPaused = isDetachedEmpty ? Boolean(getSnapshot._userPauseByChannel[chKey]) : rawPaused;
+            return {channel: chKey, route:window.location.pathname, enabled:AdBlockEnabled,
+                live:current.state?.props?.content?.type === 'live', state:(video.error ? 'Error' : player.getState?.()),
+                position:video.currentTime, readyState:video.readyState, paused:video.paused,
+                userPaused,
+                bufferedLength,
+                seeking:video.seeking,
+                syntheticMedia:Boolean(isActivelyStrippingAds || (isServingNeutralMedia && (!neutralMediaChannel || neutralMediaChannel === chKey))),
                 dvr:!!document.querySelector('#dvr-vod-overlay')};
         },
-        reload: () => {
+        reload: (opts) => {
             const current = getPlayerAndState();
             if (!current?.player) throw new Error('Player unavailable');
+            const isHardReset = Boolean(opts && opts.hardReset === true);
+            if (isHardReset && typeof current.state?.setSrc === 'function') {
+                postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: true });
+                current.state.setSrc({ isNewMediaPlayerInstance: false, refreshAccessToken: true });
+                if (typeof current.player.play === 'function') {
+                    try { current.player.play(); } catch {}
+                }
+                playerForMonitoringBuffering = null;
+                return;
+            }
             postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: false });
             try {
                 const video = current.player.getHTMLVideoElement?.();
@@ -5046,11 +7377,14 @@
                     const curTime = video.currentTime || 0;
                     if (Number.isFinite(latestStart) && Number.isFinite(liveEdge) && Number.isFinite(curTime) &&
                         liveEdge > latestStart && (curTime < latestStart - 0.05 || curTime > liveEdge + 0.5 || curTime < liveEdge - 4)) {
-                        video.currentTime = (typeof computeLiveBufferTarget === 'function')
+                        const target = (typeof computeLiveBufferTarget === 'function')
                             ? computeLiveBufferTarget(latestStart, liveEdge, 1.5)
                             : ((liveEdge - latestStart) > 0.2
                                 ? Math.min(liveEdge - 0.05, Math.max(latestStart + 0.1, liveEdge - 1.5))
                                 : latestStart);
+                        if (Math.abs(target - curTime) <= 3600) {
+                            video.currentTime = target;
+                        }
                     }
                 }
             } catch {}
@@ -5106,11 +7440,14 @@
             if (!range) return;
             const { latestStart, liveEdge, curTime } = range;
             if (liveEdge > latestStart && (curTime < latestStart - 0.05 || curTime > liveEdge + 0.5 || (liveEdge - curTime) > lagThreshold)) {
-                targetVideo.currentTime = (typeof computeLiveBufferTarget === 'function')
+                const target = (typeof computeLiveBufferTarget === 'function')
                     ? computeLiveBufferTarget(latestStart, liveEdge, edgeMargin)
                     : ((liveEdge - latestStart) > 0.2
                         ? Math.min(liveEdge - 0.05, Math.max(latestStart + 0.08, liveEdge - edgeMargin))
                         : latestStart);
+                if (Math.abs(target - curTime) <= 3600) {
+                    targetVideo.currentTime = target;
+                }
             }
         };
         if (isPausePlay) {
@@ -5139,6 +7476,9 @@
         try { adRecovery.tick(); } catch {}
         const nonStreamRoutes = ['/directory', '/settings', '/subscriptions', '/drops', '/wallet', '/friends', '/messages', '/inventory'];
         const isNonStreamRoute = typeof window !== 'undefined' && window.location && nonStreamRoutes.some(route => window.location.pathname.startsWith(route));
+        if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.syncNavigation === 'function') {
+            try { highResQualitySwap.syncNavigation(isNonStreamRoute); } catch {}
+        }
 
         if (playerForMonitoringBuffering) {
             try {
@@ -5146,14 +7486,23 @@
                 const state = playerForMonitoringBuffering.state;
                 if (!player?.core || isNonStreamRoute) {
                     playerForMonitoringBuffering = null;
+                    if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleCancelForNavigation === 'function') {
+                        highResQualitySwap.handleCancelForNavigation();
+                    }
                 } else {
                     const videoEl = player.getHTMLVideoElement?.();
                     if (videoEl) attachLiveVideoGapListeners(videoEl);
                     if (state.props?.content?.type === 'live' && !player.isPaused() && !videoEl?.ended) {
                         const position = player.core?.state?.position;
-                        const isPosStationary = Boolean(playerBufferState.hasStreamStarted && playerBufferState.position !== undefined && position !== undefined && playerBufferState.position === position);
+                        const nowMs = Date.now();
+                        if (playerBufferState.hasStreamStarted && playerBufferState.position !== undefined && position !== undefined && playerBufferState.position === position) {
+                            if (!playerBufferState.stationarySince) playerBufferState.stationarySince = nowMs;
+                        } else {
+                            playerBufferState.stationarySince = 0;
+                        }
+                        const isPosStationary = Boolean(playerBufferState.stationarySince > 0 && (nowMs - playerBufferState.stationarySince) >= 1500);
                         healLivePlaybackGap(player, state, isPosStationary);
-                        if (playerBufferState.lastFixTime <= Date.now() - PlayerBufferingMinRepeatDelay) {
+                        if (playerBufferState.lastFixTime <= nowMs - PlayerBufferingMinRepeatDelay) {
                             const m3u8Url = player.core?.state?.path;
                             if (m3u8Url) {
                                 const fileName = new URL(m3u8Url).pathname.split('/').pop();
@@ -5164,6 +7513,7 @@
                                         playerBufferState.channelName = channelName;
                                         playerBufferState.hasStreamStarted = false;
                                         playerBufferState.numSame = 0;
+                                        playerBufferState.stationarySince = 0;
                                         if (hadPreviousChannel) {
                                             if (typeof isActivelyStrippingAds !== 'undefined') isActivelyStrippingAds = false;
                                             if (typeof adStrippingChannel !== 'undefined') adStrippingChannel = '';
@@ -5171,7 +7521,9 @@
                                             if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = false;
                                             if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
                                             if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = '';
-                                            if (typeof resetPostAdContiguousHealState === 'function') resetPostAdContiguousHealState();
+                                            if (typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleCancelForNavigation === 'function') {
+                                                highResQualitySwap.handleCancelForNavigation();
+                                            }
                                         }
                                     }
                                 }
@@ -5204,6 +7556,8 @@
                             playerBufferState.bufferedPosition = bufferedPosition;
                             playerBufferState.bufferDuration = bufferDuration;
                         }
+                    } else {
+                        playerBufferState.stationarySince = 0;
                     }
                 }
             } catch (err) {
@@ -5227,14 +7581,10 @@
     }
 
     let lastLiveGapHealTime = 0;
-    let lastContiguousPostAdHealTime = 0;
-    let postAdContiguousHealCount = 0;
-    let lastContiguousHealWasNeutral = false;
-    function resetPostAdContiguousHealState() {
-        lastContiguousPostAdHealTime = 0;
-        postAdContiguousHealCount = 0;
-        lastContiguousHealWasNeutral = false;
-    }
+    let lastTimestampDesyncRecoveryTime = 0;
+    let lastObservedHealVideo = null;
+    let lastObservedHealTime = -1;
+    let lastObservedHealAdvancedAt = 0;
 
     function readLatestBufferedRange(video) {
         try {
@@ -5270,6 +7620,28 @@
         }
     }
 
+    function triggerTimestampDesyncRecovery(player, state, now) {
+        if (now - lastTimestampDesyncRecoveryTime < 10000) return false;
+        lastTimestampDesyncRecoveryTime = now;
+        lastLiveGapHealTime = now;
+        if (typeof postTwitchWorkerMessage === 'function') {
+            postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: true });
+        }
+        if (typeof state?.setSrc === 'function') {
+            state.setSrc({ isNewMediaPlayerInstance: false, refreshAccessToken: true });
+        }
+        if (typeof player?.play === 'function') {
+            try { player.play(); } catch {}
+        }
+        if (typeof playerForMonitoringBuffering !== 'undefined') {
+            playerForMonitoringBuffering = null;
+        }
+        if (typeof console !== 'undefined' && typeof console.info === 'function') {
+            console.info('[TwitchAdBlocker Diagnostic]', 'timestamp-desync-recovery');
+        }
+        return true;
+    }
+
     function healLivePlaybackGap(player, state, isWaitingOrFrozen = false) {
         if ((typeof AdBlockEnabled !== 'undefined' && !AdBlockEnabled) || (typeof document !== 'undefined' && document.querySelector?.('#dvr-vod-overlay'))) {
             return false;
@@ -5278,72 +7650,72 @@
             return false;
         }
         if (player.isPaused?.() || player.core?.paused) {
+            lastObservedHealTime = -1;
+            lastObservedHealAdvancedAt = 0;
             return false;
         }
         const video = player.getHTMLVideoElement?.();
         if (!video || video.seeking || video.ended) {
+            lastObservedHealTime = -1;
+            lastObservedHealAdvancedAt = 0;
             return false;
         }
         const now = Date.now();
-        const strippingActive = (typeof isActivelyStrippingAds !== 'undefined' && Boolean(isActivelyStrippingAds));
-        if (strippingActive) {
-            resetPostAdContiguousHealState();
-        }
-        if (now - lastLiveGapHealTime < 1500) {
-            return false;
-        }
         const range = readLatestBufferedRange(video);
         if (!range) {
             return false;
         }
         const { lastIdx, latestStart, latestEnd, currentTime } = range;
 
-        const neutralActive = (typeof isServingNeutralMedia !== 'undefined' && Boolean(isServingNeutralMedia));
-        let adStripEndedAt = (typeof lastAdStrippingEndedTime !== 'undefined' && lastAdStrippingEndedTime > 0) ? lastAdStrippingEndedTime : 0;
-        let neutralEndedAt = (typeof lastNeutralMediaEndedTime !== 'undefined' && lastNeutralMediaEndedTime > 0) ? lastNeutralMediaEndedTime : 0;
-        let latestAdEndAt = Math.max(adStripEndedAt, neutralEndedAt);
-        if (lastContiguousPostAdHealTime > 0 && latestAdEndAt > lastContiguousPostAdHealTime + 6000) {
-            resetPostAdContiguousHealState();
-        } else if (postAdContiguousHealCount >= 1 && lastContiguousPostAdHealTime > 0 && (now - lastContiguousPostAdHealTime) > 6000) {
-            if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
-            if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
-            adStripEndedAt = 0;
-            neutralEndedAt = 0;
-            latestAdEndAt = 0;
-            if ((now - lastContiguousPostAdHealTime) >= 15000) {
-                resetPostAdContiguousHealState();
-            }
+        if (video !== lastObservedHealVideo) {
+            lastObservedHealVideo = video;
+            lastObservedHealTime = currentTime;
+            lastObservedHealAdvancedAt = now;
+        } else if (Math.abs(currentTime - lastObservedHealTime) > 0.02) {
+            lastObservedHealTime = currentTime;
+            lastObservedHealAdvancedAt = now;
         }
-        const recentlyEndedAdStrip = !strippingActive && latestAdEndAt > 0 && (now - latestAdEndAt) < 20000;
-        const postAdLiveReady = recentlyEndedAdStrip && (
-            !neutralActive ||
-            (adStripEndedAt > 0 && (now - adStripEndedAt) >= 1000)
-        );
-        const playerStateName = player.getState?.();
-        const isStalledOrBuffering = isWaitingOrFrozen || (video.readyState !== undefined && video.readyState < 3) || playerStateName === 'Buffering' || video.paused;
+        const frozenDurationMs = lastObservedHealAdvancedAt > 0 ? (now - lastObservedHealAdvancedAt) : 0;
+        const isGenuinelyFrozen = frozenDurationMs >= 1500;
 
-        // 1. Stranded playhead ahead of buffer (e.g., after hybrid high-res preroll timeline reset)
-        if (currentTime > latestEnd + 0.5 && latestEnd > latestStart + 0.5 && (isStalledOrBuffering || recentlyEndedAdStrip || currentTime > latestEnd + 1.0)) {
+        if (now - lastLiveGapHealTime < 1500) {
+            return false;
+        }
+
+        const playerStateName = player.getState?.();
+        const isLowReadyState = video.readyState !== undefined && video.readyState < 3;
+        const isStalledOrBuffering = isWaitingOrFrozen || isGenuinelyFrozen || isLowReadyState || playerStateName === 'Buffering' || video.paused;
+
+        // 0. Timestamp-desync sanity cap: never jump video.currentTime by hours (> 3600s);
+        // trigger a clean setSrc recovery instead.
+        if (latestStart > currentTime + 3600 || currentTime > latestEnd + 3600) {
+            return triggerTimestampDesyncRecovery(player, state, now);
+        }
+
+        // 1. Stranded playhead ahead of buffer (e.g., after timeline reset)
+        if (currentTime > latestEnd + 0.5 && latestEnd > latestStart + 0.5 && (isStalledOrBuffering || currentTime > latestEnd + 1.0)) {
             const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 2.0);
             lastLiveGapHealTime = now;
-            if (recentlyEndedAdStrip) {
-                if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
-                if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
-                resetPostAdContiguousHealState();
-            }
+            if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+            if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
             seekAndResumeLiveVideo(video, targetTime);
             return true;
         }
 
         // 2. Disjoint MSE TimeRanges or currentTime stranded before the latest buffered range
         if (currentTime < latestStart - 0.05 && latestEnd > latestStart + 0.5) {
+            const strippingActive = (typeof isActivelyStrippingAds !== 'undefined' && Boolean(isActivelyStrippingAds));
+            const adStripEndedAt = (typeof lastAdStrippingEndedTime !== 'undefined' && lastAdStrippingEndedTime > 0) ? lastAdStrippingEndedTime : 0;
+            const neutralEndedAt = (typeof lastNeutralMediaEndedTime !== 'undefined' && lastNeutralMediaEndedTime > 0) ? lastNeutralMediaEndedTime : 0;
+            const latestAdEndAt = Math.max(adStripEndedAt, neutralEndedAt);
+            const recentlyEndedAdStrip = !strippingActive && latestAdEndAt > 0 && (now - latestAdEndAt) < 20000;
             let inActiveSubRange = false;
             if (!recentlyEndedAdStrip) {
                 try {
                     for (let i = 0; i < lastIdx; i++) {
                         const rStart = video.buffered.start(i);
                         const rEnd = video.buffered.end(i);
-                        if (currentTime >= rStart - 0.05 && currentTime < rEnd - 0.3 && video.readyState >= 3 && !video.paused && !isWaitingOrFrozen) {
+                        if (currentTime >= rStart - 0.05 && currentTime < rEnd - 0.3 && video.readyState >= 3 && !video.paused && !isWaitingOrFrozen && !isGenuinelyFrozen) {
                             inActiveSubRange = true;
                             break;
                         }
@@ -5355,11 +7727,8 @@
                     ? computeLiveBufferTarget(latestStart, latestEnd, 3.0)
                     : (latestStart + 0.1);
                 lastLiveGapHealTime = now;
-                if (recentlyEndedAdStrip) {
-                    if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
-                    if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
-                    resetPostAdContiguousHealState();
-                }
+                if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
+                if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
                 seekAndResumeLiveVideo(video, targetTime);
                 return true;
             }
@@ -5375,32 +7744,10 @@
             return true;
         }
 
-        // 4. Post-midroll / post-neutral-media contiguous catch-up: jump promptly past stale looped
-        // cachedMedia filler (~12-14s) to the fresh live edge once the ad burst ends.
-        const postAdLag = latestEnd - currentTime;
-        const canFirstContiguousHeal = postAdContiguousHealCount === 0 && postAdLag > 4.0;
-        const settleLagThreshold = (lastContiguousHealWasNeutral && !neutralActive) ? 5.0 : 7.5;
-        const canSettleContiguousHeal = postAdContiguousHealCount === 1 && (now - lastContiguousPostAdHealTime) <= 6000 && postAdLag > settleLagThreshold;
-        if (postAdLiveReady && (canFirstContiguousHeal || canSettleContiguousHeal) && latestEnd > latestStart + 2.5) {
-            const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 2.0);
-            if (targetTime > currentTime + 1.5) {
-                lastLiveGapHealTime = now;
-                lastContiguousPostAdHealTime = now;
-                if (canSettleContiguousHeal) {
-                    postAdContiguousHealCount = 2;
-                    if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
-                    if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
-                } else {
-                    postAdContiguousHealCount = 1;
-                    lastContiguousHealWasNeutral = neutralActive;
-                }
-                seekAndResumeLiveVideo(video, targetTime);
-                return true;
-            }
-        }
-
-        // 5. General contiguous range stall: never seek within normal IVS live buffer (<= 8.5s ahead of currentTime).
-        if (isStalledOrBuffering && (latestEnd - currentTime) > 8.5 && latestEnd > latestStart + 3.0) {
+        // 4. General contiguous range stall: only seek when genuinely stalled/frozen (readyState < 3 or frozen >= 1.5s),
+        // never seek while live playback is healthy (readyState >= 3 && !paused && frames advancing).
+        if ((isLowReadyState || isGenuinelyFrozen || (isWaitingOrFrozen && playerStateName === 'Buffering')) &&
+            !video.paused && (latestEnd - currentTime) > 8.5 && latestEnd > latestStart + 3.0) {
             const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 3.0);
             if (targetTime > currentTime + 1.0) {
                 lastLiveGapHealTime = now;
@@ -5657,15 +8004,20 @@
         if (event.data.type === 'TWITCH_ADBLOCK_SETTINGS') {
             const settings = event.data.settings;
             if (settings) {
+                let adBlockDisabledNow = false;
                 if (typeof settings.adBlockEnabled !== 'undefined') {
                     AdBlockEnabled = settings.adBlockEnabled !== false;
                     if (typeof window !== 'undefined') window.AdBlockEnabled = AdBlockEnabled;
+                    adBlockDisabledNow = !AdBlockEnabled;
                 }
                 if (typeof settings.vodUnlockEnabled !== 'undefined') {
                     VodUnlockEnabled = settings.vodUnlockEnabled !== false;
                     if (typeof window !== 'undefined') window.VodUnlockEnabled = VodUnlockEnabled;
                 }
                 postTwitchWorkerMessage('UpdateSettings', settings);
+                if (adBlockDisabledNow && typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleRestore === 'function') {
+                    highResQualitySwap.handleRestore({ reason: 'adblock-disabled', allowWhenDisabled: true });
+                }
             }
         }
     });

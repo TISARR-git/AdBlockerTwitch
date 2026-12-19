@@ -38,8 +38,14 @@ test('R1: twitch-interceptor.js exists, hooks window.Worker, and registers in DO
 });
 
 test('R2: Absolute preservation of Source/1080p60/1440p quality and local cascade player types', () => {
-    // Check that BackupPlayerTypes strictly includes high quality profiles only [embed, popout, thunderdome]
-    assert.match(interceptorSource, /scope\.BackupPlayerTypes\s*=\s*\[\s*'embed',\s*'popout',\s*'frontpage',\s*'thunderdome'\s*\]/);
+    // Check that declareOptions BackupPlayerTypes stays synced with main-thread BackupPlayerTypes
+    const scopeMatch = interceptorSource.match(/scope\.BackupPlayerTypes\s*=\s*(\[[\s\S]*?\]);/);
+    const mainMatch = interceptorSource.match(/let BackupPlayerTypes\s*=\s*(\[[\s\S]*?\]);/);
+    assert.ok(scopeMatch && mainMatch, 'Both scope.BackupPlayerTypes and main-thread BackupPlayerTypes must be defined');
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(vm.runInNewContext('(' + scopeMatch[1] + ')'))),
+        JSON.parse(JSON.stringify(vm.runInNewContext('(' + mainMatch[1] + ')')))
+    );
 
     // Neutral micro-segment video data URL must be present
     assert.doesNotMatch(interceptorSource, /const neutralSegmentDataUrl/);

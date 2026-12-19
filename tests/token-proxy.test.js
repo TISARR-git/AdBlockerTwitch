@@ -100,8 +100,15 @@ test('Elimination of External Proxies: twitch-interceptor.js does not define TOK
 // Suite 2: Local Cascade Architecture & Player Types
 // =========================================================================
 
-test('Local Cascade: BackupPlayerTypes defines full local cascade [embed, popout, thunderdome]', () => {
-    assert.match(interceptorSource, /scope\.BackupPlayerTypes\s*=\s*\[\s*'embed',\s*'popout',\s*'frontpage',\s*'thunderdome'\s*\]/);
+test('Local Cascade: BackupPlayerTypes defines full synced local cascade including popout, ps4, frontpage, embed, thunderdome', () => {
+    const scopeMatch = interceptorSource.match(/scope\.BackupPlayerTypes\s*=\s*(\[[\s\S]*?\]);/);
+    const mainMatch = interceptorSource.match(/let BackupPlayerTypes\s*=\s*(\[[\s\S]*?\]);/);
+    assert.ok(scopeMatch && mainMatch, 'Both scope.BackupPlayerTypes and main-thread BackupPlayerTypes must exist');
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(vm.runInNewContext('(' + scopeMatch[1] + ')'))),
+        JSON.parse(JSON.stringify(vm.runInNewContext('(' + mainMatch[1] + ')'))),
+        'declareOptions scope.BackupPlayerTypes must match main-thread BackupPlayerTypes'
+    );
 });
 
 test('Local Cascade: fetchBackupPlaylist searches backup playlist during prerolls even when hasStartedLive is false', async () => {
@@ -597,7 +604,9 @@ test('Error #3000 Prevention: hookWorkerFetch returns pre-generated neutral TS s
     const adResp = await workerCtx.fetch('https://video-edge.example.com/ad-segment.ts');
     assert.equal(adResp.status, 200, 'Must return 200 OK neutral segment');
     const adBuf = await adResp.arrayBuffer();
-    assert.equal(adBuf.byteLength, 2444, 'Must return pre-generated neutral TS segment instead of stale live buffer');
+    const expectedTsLen = Buffer.from(interceptorSource.match(/const neutralTsBase64 = '([^']+)';/)[1], 'base64').length;
+    assert.equal(adBuf.byteLength, expectedTsLen, 'Must return pre-generated neutral TS segment instead of stale live buffer');
+    assert.equal(adBuf.byteLength % 188, 0, 'Neutral TS segment must be 188-byte aligned');
 });
 
 // =========================================================================
