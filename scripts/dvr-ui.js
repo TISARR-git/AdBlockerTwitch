@@ -5,6 +5,11 @@
     if (window.__twitchDvrUiLoaded) return;
     window.__twitchDvrUiLoaded = true;
 
+    const nativeConsole = (typeof globalThis !== 'undefined' && globalThis.console) || { log() {}, info() {}, warn() {}, error() {}, debug() {} };
+    const console = (typeof window !== 'undefined' && window.__twitchAdBlockerDebug && typeof window.__twitchAdBlockerDebug.createLogger === 'function')
+        ? window.__twitchAdBlockerDebug.createLogger('dvr-ui')
+        : nativeConsole;
+
     // Configuration
     const DVR_UPDATE_INTERVAL = 1000; // Update UI every second
     const DVR_BAR_ID = 'twitch-adblocker-dvr-bar';

@@ -24,6 +24,9 @@
                 targetVideo.pause();
             }
             node.style.setProperty('display', 'none', 'important');
+            if (typeof window !== 'undefined' && window.__twitchAdBlockerDebug && typeof window.__twitchAdBlockerDebug.logEvent === 'function') {
+                window.__twitchAdBlockerDebug.logEvent('ad-surfaces', 'info', 'outstream-hidden', { tag: node.tagName });
+            }
             return;
         }
     }

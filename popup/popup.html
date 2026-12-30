@@ -65,6 +65,25 @@
           <span class="slider"></span>
         </label>
       </div>
+      <div class="toggle-divider"></div>
+      <div class="toggle-row" style="display: flex; justify-content: space-between; align-items: center;">
+        <span class="toggle-label" style="margin-left: 0; font-weight: 500;" data-i18n="toggle_debug">Mode Debug (Logs)</span>
+        <label class="toggle">
+          <input type="checkbox" id="debugToggle">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="debug-panel" id="debugPanel" style="display: none;">
+        <div class="debug-meta">
+          <span class="debug-count" id="debugLogCount">0 logs</span>
+          <span class="debug-folder" data-i18n="debug_folder">Téléchargements/TwitchAdBlocker-Logs/</span>
+        </div>
+        <div class="debug-actions">
+          <button type="button" class="debug-btn debug-btn-primary" id="exportLogsBtn" data-i18n="debug_export" disabled>📥 Exporter</button>
+          <button type="button" class="debug-btn debug-btn-secondary" id="clearLogsBtn" data-i18n="debug_clear" disabled>🗑️ Vider</button>
+        </div>
+        <div class="debug-status" id="debugStatusMsg" style="display: none;"></div>
+      </div>
     </div>
 
     <div class="stats-section">

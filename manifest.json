@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch AdBlocker+",
-  "version": "1.2.9",
+  "version": "1.3.0",
   "description": "Block Twitch ads + Watch sub-only VODs for free",
   "permissions": [
     "storage",
@@ -26,6 +26,7 @@
         "*://*.twitch.tv/*"
       ],
       "js": [
+        "scripts/debug-bridge.js",
         "scripts/inject.js",
         "scripts/twitch-interceptor.js",
         "scripts/ad-surfaces.js",

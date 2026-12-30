@@ -1236,3 +1236,152 @@ test('Gotaga Cold-Start 1440p60 Preroll Race: defers SwapToCleanQuality while pl
     assert.equal(workerMsgs.length, 1);
     assert.equal(workerMsgs[0].key, 'CancelHighResPoll', 'Navigation while pendingSwap is queued must cancel worker poll');
 });
+
+test('Post-swap stuck-seeking disjoint MSE recovery jumps immediately without touching normal user seeks', () => {
+    const fnHeal = source.slice(source.indexOf('let lastLiveGapHealTime = 0;'), source.indexOf('function hookFetch('));
+    let fakeNow = 50000;
+    const video = {
+        currentTime: 672.01,
+        readyState: 1,
+        paused: false,
+        seeking: true,
+        ended: false,
+        buffered: {
+            length: 2,
+            start: (i) => (i === 0 ? 672.01 : 673.07),
+            end: (i) => (i === 0 ? 672.12 : 674.14)
+        },
+        play: () => Promise.resolve()
+    };
+    const player = {
+        core: { paused: false },
+        isPaused: () => false,
+        getState: () => 'Buffering',
+        getHTMLVideoElement: () => video
+    };
+    const state = { props: { content: { type: 'live' } } };
+
+    const ctx = vm.createContext({
+        Date: { now: () => fakeNow },
+        Math,
+        Number,
+        Boolean,
+        AdBlockEnabled: true,
+        isActivelyStrippingAds: false,
+        isServingNeutralMedia: false,
+        document: { querySelector: () => null }
+    });
+    vm.runInContext(fnHeal, ctx);
+
+    // 1. Without a recent quality swap, video.seeking=true MUST still block healing (preserves user seek)
+    assert.equal(ctx.healLivePlaybackGap(player, state, true), false, 'Normal user seeking must never be hijacked');
+    assert.equal(video.currentTime, 672.01);
+
+    // 2. Right after an automated 1440p60<->1080p60 quality swap, stuck seeking on dead [672.01, 672.12] jumps into [673.07, 674.14]
+    ctx.noteQualitySwapTransition(fakeNow - 700);
+    assert.equal(ctx.healLivePlaybackGap(player, state, true), true, 'Post-swap stuck seeking on dead subrange must jump immediately');
+    assert.equal(Number(video.currentTime.toFixed(2)), 673.17);
+});
+
+test('Startup tiny neutral buffer (0.53s at t=0, paused=true) does not trigger premature flush jump', () => {
+    const fnHeal = source.slice(source.indexOf('let lastLiveGapHealTime = 0;'), source.indexOf('function hookFetch('));
+    let fakeNow = 20000;
+    const video = {
+        currentTime: 0,
+        readyState: 1,
+        paused: true,
+        seeking: false,
+        ended: false,
+        buffered: {
+            length: 1,
+            start: () => 6.0,
+            end: () => 6.53
+        },
+        play: () => Promise.resolve()
+    };
+    const player = {
+        core: { paused: false },
+        isPaused: () => false,
+        getState: () => 'Buffering',
+        getHTMLVideoElement: () => video
+    };
+    const state = { props: { content: { type: 'live' } } };
+
+    const ctx = vm.createContext({
+        Date: { now: () => fakeNow },
+        Math,
+        Number,
+        Boolean,
+        AdBlockEnabled: true,
+        isActivelyStrippingAds: false,
+        isServingNeutralMedia: true,
+        document: { querySelector: () => null }
+    });
+    vm.runInContext(fnHeal, ctx);
+
+    assert.equal(ctx.healLivePlaybackGap(player, state, true), false, 'Must hold off on tiny 0.53s startup neutral buffer');
+    assert.equal(video.currentTime, 0);
+
+    // Once buffer reaches >= 1.5s, jump proceeds cleanly
+    video.buffered.end = () => 8.0;
+    assert.equal(ctx.healLivePlaybackGap(player, state, true), true, 'Must jump cleanly once >=1.5s is buffered');
+    assert.equal(Number(video.currentTime.toFixed(2)), 6.1);
+});
+
+test('createSeamlessSwapOverlayShield hides Twitch spinner during quality swap and cleans up on playing or safety timeout', () => {
+    const shieldCode = source.slice(
+        source.indexOf('function createSeamlessSwapOverlayShield()'),
+        source.indexOf('const seamlessSwapShield =')
+    );
+    const classes = new Set();
+    const styles = new Map();
+    const scheduled = [];
+
+    const ctx = vm.createContext({
+        Number,
+        Math,
+        setTimeout: (fn, ms) => {
+            const entry = { fn, ms, cleared: false };
+            scheduled.push(entry);
+            return entry;
+        },
+        clearTimeout: (entry) => { if (entry) entry.cleared = true; },
+        document: {
+            head: {
+                appendChild: (el) => { styles.set(el.id, el); }
+            },
+            documentElement: {
+                classList: {
+                    add: (c) => classes.add(c),
+                    remove: (c) => classes.delete(c)
+                }
+            },
+            getElementById: (id) => styles.get(id) || null,
+            createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '' })
+        }
+    });
+    vm.runInContext(`${shieldCode}\nthis.shield = createSeamlessSwapOverlayShield();`, ctx);
+
+    ctx.shield.activate(2200);
+    assert.equal(ctx.shield.isActive(), true);
+    assert.equal(classes.has('tw-ab-seamless-swap'), true);
+    assert.ok(styles.has('twitch-adblocker-seamless-swap-style'));
+    assert.ok(styles.get('twitch-adblocker-seamless-swap-style').textContent.includes('.tw-loading-spinner'));
+
+    // Video resumes playing -> schedules 250ms settle deactivation
+    ctx.shield.notifyPlaying();
+    const settleTimer = scheduled.find(t => t.ms === 250 && !t.cleared);
+    assert.ok(settleTimer, 'notifyPlaying must schedule short settle cleanup');
+    settleTimer.fn();
+    assert.equal(ctx.shield.isActive(), false);
+    assert.equal(classes.has('tw-ab-seamless-swap'), false);
+
+    // Re-activate without playing -> safety timeout deactivates automatically
+    ctx.shield.activate(2200);
+    assert.equal(ctx.shield.isActive(), true);
+    const safetyTimer = scheduled.at(-1);
+    assert.equal(safetyTimer.ms, 2200);
+    safetyTimer.fn();
+    assert.equal(ctx.shield.isActive(), false);
+    assert.equal(classes.has('tw-ab-seamless-swap'), false);
+});

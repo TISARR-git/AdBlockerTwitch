@@ -235,6 +235,97 @@ body {
   font-weight: 500;
 }
 
+.toggle-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: -2px 0;
+}
+
+.debug-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: rgba(145, 71, 255, 0.08);
+  border: 1px solid rgba(145, 71, 255, 0.25);
+  border-radius: 10px;
+}
+
+.debug-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.debug-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: #efeff1;
+}
+
+.debug-folder {
+  font-size: 10px;
+  color: #adadb8;
+  word-break: break-all;
+}
+
+.debug-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.debug-btn {
+  flex: 1;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.debug-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.debug-btn-primary {
+  background: linear-gradient(90deg, #9147ff, #a970ff);
+  color: #fff;
+}
+
+.debug-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+}
+
+.debug-btn-secondary {
+  background: rgba(255, 255, 255, 0.09);
+  color: #efeff1;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.debug-btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.debug-status {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #bf94ff;
+  word-break: break-word;
+}
+
+.debug-status.is-error {
+  color: #ff6b81;
+}
+
+.debug-status.is-success {
+  color: #4ade80;
+}
+
 .stats-section {
   display: flex;
   justify-content: center;

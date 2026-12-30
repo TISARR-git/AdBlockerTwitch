@@ -379,12 +379,15 @@
         scope.IsAdStrippingEnabled = true;
         scope.AdBlockEnabled = true;
         scope.VodUnlockEnabled = true;
+        scope.DebugEnabled = false;
         try {
             if (typeof localStorage !== 'undefined') {
                 const lsAdBlock = localStorage.getItem('twAdBlockEnabled');
                 if (lsAdBlock !== null) scope.AdBlockEnabled = lsAdBlock !== 'false';
                 const lsVod = localStorage.getItem('twVodUnlockEnabled');
                 if (lsVod !== null) scope.VodUnlockEnabled = lsVod !== 'false';
+                const lsDebug = localStorage.getItem('twDebug');
+                if (lsDebug !== null) scope.DebugEnabled = lsDebug === 'true';
             }
         } catch (e) {}
         scope.NativeAccountTokens = {};
@@ -409,14 +412,100 @@
     }
     let AdBlockEnabled = true;
     let VodUnlockEnabled = true;
+    let DebugEnabled = false;
     try {
         if (typeof localStorage !== 'undefined') {
             const lsAdBlock = localStorage.getItem('twAdBlockEnabled');
             if (lsAdBlock !== null) AdBlockEnabled = lsAdBlock !== 'false';
             const lsVod = localStorage.getItem('twVodUnlockEnabled');
             if (lsVod !== null) VodUnlockEnabled = lsVod !== 'false';
+            const lsDebug = localStorage.getItem('twDebug');
+            if (lsDebug !== null) DebugEnabled = lsDebug === 'true';
         }
     } catch (e) {}
+
+    function emitWorkerDebugLog(level, ...args) {
+        if (typeof DebugEnabled === 'undefined' || !DebugEnabled) return;
+        if (typeof self === 'undefined' || typeof self.postMessage !== 'function') return;
+        try {
+            const message = args.map((arg) => {
+                if (typeof arg === 'string') return arg;
+                if (arg instanceof Error) return arg.name + ': ' + arg.message;
+                try { return JSON.stringify(arg); } catch { return String(arg); }
+            }).join(' ');
+            self.postMessage({
+                key: 'AdBlockDebugLog',
+                ts: Date.now(),
+                level: level || 'info',
+                source: 'worker',
+                channel: (typeof ActiveWorkerChannel !== 'undefined' && ActiveWorkerChannel) ? String(ActiveWorkerChannel) : '',
+                message
+            });
+        } catch {}
+    }
+
+    function emitMainDebug(source, level, ...args) {
+        if (typeof window === 'undefined' || !window.__twitchAdBlockerDebug || typeof window.__twitchAdBlockerDebug.log !== 'function') {
+            return;
+        }
+        try {
+            window.__twitchAdBlockerDebug.log(source || 'interceptor', level || 'info', ...args);
+        } catch {}
+    }
+
+    function emitPlaybackDebug(level, eventName, detail) {
+        if (typeof window === 'undefined' || !window.__twitchAdBlockerDebug || typeof window.__twitchAdBlockerDebug.isEnabled !== 'function') {
+            return;
+        }
+        if (!window.__twitchAdBlockerDebug.isEnabled()) return;
+        try {
+            window.__twitchAdBlockerDebug.logEvent('playback', level || 'info', eventName, detail);
+        } catch {}
+    }
+
+    function readVideoDebugSnapshot(player, state, video) {
+        const snap = {};
+        try {
+            const m3u8Path = player?.core?.state?.path || '';
+            const chMatch = m3u8Path ? m3u8Path.match(/\/channel\/hls\/([^/]+)\.m3u8/i) : null;
+            if (chMatch && chMatch[1]) snap.channel = chMatch[1].toLowerCase();
+            else if (typeof playerBufferState !== 'undefined' && playerBufferState.channelName) snap.channel = playerBufferState.channelName;
+            snap.playerState = player?.getState?.() || 'unknown';
+            if (state?.props?.content?.type) snap.contentType = state.props.content.type;
+            const qName = player?.getQuality?.()?.name || player?.core?.state?.quality?.name || '';
+            if (qName) snap.quality = qName;
+            if (video) {
+                const cur = Number.isFinite(video.currentTime) ? Number(video.currentTime.toFixed(3)) : -1;
+                snap.t = cur;
+                snap.rs = video.readyState;
+                snap.ns = video.networkState;
+                snap.paused = Boolean(video.paused);
+                if (video.seeking) snap.seeking = true;
+                if (player?.core?.paused) snap.corePaused = true;
+                const ranges = [];
+                let latestEnd = null;
+                if (video.buffered && video.buffered.length > 0) {
+                    const maxR = Math.min(video.buffered.length, 4);
+                    for (let i = 0; i < maxR; i++) {
+                        const s = video.buffered.start(i);
+                        const e = video.buffered.end(i);
+                        ranges.push([Number(s.toFixed(2)), Number(e.toFixed(2))]);
+                    }
+                    latestEnd = video.buffered.end(video.buffered.length - 1);
+                }
+                snap.buf = ranges;
+                if (latestEnd !== null && Number.isFinite(cur) && cur >= 0) {
+                    snap.aheadSec = Number((latestEnd - cur).toFixed(2));
+                }
+                if (video.error) {
+                    snap.mediaError = { code: video.error.code, message: video.error.message || '' };
+                }
+            }
+            if (typeof isActivelyStrippingAds !== 'undefined') snap.adStrip = Boolean(isActivelyStrippingAds);
+            if (typeof isServingNeutralMedia !== 'undefined') snap.neutral = Boolean(isServingNeutralMedia);
+        } catch {}
+        return snap;
+    }
     let IsAdStrippingEnabled = true;
     let AdSignifier = 'stitched';
     let SimulatedAdsDepth = 0;
@@ -722,6 +811,7 @@
                     ${stabilizeSourceBoundary.toString()}
                     ${summarizePlaylistTimeline.toString()}
                     ${recordPlaylistTransition.toString()}
+                    ${typeof emitWorkerDebugLog === 'function' ? emitWorkerDebugLog.toString() : ''}
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
                     ${getAccessToken.toString()}
@@ -737,6 +827,7 @@
                     BackupSearchDurationMs = ${JSON.stringify(typeof BackupSearchDurationMs !== 'undefined' ? BackupSearchDurationMs : 3600)};
                     AdBlockEnabled = ${JSON.stringify(typeof AdBlockEnabled !== 'undefined' ? AdBlockEnabled : true)};
                     VodUnlockEnabled = ${JSON.stringify(typeof VodUnlockEnabled !== 'undefined' ? VodUnlockEnabled : true)};
+                    DebugEnabled = ${JSON.stringify(typeof DebugEnabled !== 'undefined' ? DebugEnabled : false)};
                     GQLDeviceID = ${JSON.stringify(typeof GQLDeviceID !== 'undefined' ? GQLDeviceID : null)};
                     AuthorizationHeader = ${JSON.stringify(typeof AuthorizationHeader !== 'undefined' ? AuthorizationHeader : null)};
                     ClientIntegrityHeader = ${JSON.stringify(typeof ClientIntegrityHeader !== 'undefined' ? ClientIntegrityHeader : null)};
@@ -772,6 +863,7 @@
                                     }
                                 }
                                 if (typeof e.data.value.vodUnlockEnabled !== 'undefined') VodUnlockEnabled = e.data.value.vodUnlockEnabled !== false;
+                                if (typeof e.data.value.debugEnabled !== 'undefined') DebugEnabled = e.data.value.debugEnabled === true;
                             }
                         } else if (e.data.key == 'CancelHighResPoll') {
                             if (typeof self._stopHighResCleanPoll === 'function') {
@@ -826,6 +918,7 @@
                         } catch (e) {
                             self.postMessage({ key: 'AdBlockDiagnostic', event: 'worker-failed', error: e.name });
                             console.error('[TwitchAdBlocker] Worker eval error:', e);
+                            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('error', '[TwitchAdBlocker] Worker eval error:', e);
                         }
                     } else {
                         self.postMessage({ key: 'AdBlockDiagnostic', event: 'worker-source-unavailable' });
@@ -837,8 +930,18 @@
                 this.addEventListener('message', async (e) => {
                     if (!e.data) return;
                     if (e.data.key == 'AdBlockDiagnostic') {
-                        console.info('[TwitchAdBlocker Diagnostic]', e.data.event, e.data.error || '', e.data.timeline ? JSON.stringify(e.data.timeline) : '', e.data.rendition ? JSON.stringify(e.data.rendition) : '');
+                        const diagTimeline = e.data.timeline ? JSON.stringify(e.data.timeline) : '';
+                        const diagRendition = e.data.rendition ? JSON.stringify(e.data.rendition) : '';
+                        const diagProfile = e.data.profile ? String(e.data.profile) : '';
+                        console.info('[TwitchAdBlocker Diagnostic]', e.data.event, e.data.error || '', diagProfile, diagTimeline, diagRendition);
+                        if (typeof emitMainDebug === 'function') {
+                            emitMainDebug('diagnostic', 'info', '[TwitchAdBlocker Diagnostic]', e.data.event, e.data.error || '', diagProfile, diagTimeline, diagRendition);
+                        }
                         if ((e.data.event === 'ad-gap' || e.data.event === 'backup-active') && e.data.channel) adRecovery.noteGap(e.data.channel);
+                    } else if (e.data.key == 'AdBlockDebugLog') {
+                        if (typeof window !== 'undefined' && window.__twitchAdBlockerDebug && typeof window.__twitchAdBlockerDebug.logFromWorker === 'function') {
+                            window.__twitchAdBlockerDebug.logFromWorker(e.data);
+                        }
                     } else if (e.data.key == 'RequestNativeToken') {
                         if (e.data.channel) {
                             const ch = e.data.channel.toLowerCase();
@@ -912,7 +1015,15 @@
                             if (endedStripping && typeof lastAdStrippingEndedTime !== 'undefined') {
                                 lastAdStrippingEndedTime = Date.now();
                             }
+                            const prevStrippingState = isActivelyStrippingAds;
                             isActivelyStrippingAds = nextStripping;
+                            if (prevStrippingState !== nextStripping && typeof emitPlaybackDebug === 'function') {
+                                emitPlaybackDebug('info', 'ad-stripping-state', {
+                                    channel: bannerChannel || prevAdChannel,
+                                    active: nextStripping,
+                                    endedStripping
+                                });
+                            }
                             if (typeof adStrippingChannel !== 'undefined') {
                                 if (bannerChannel) {
                                     adStrippingChannel = bannerChannel;
@@ -939,6 +1050,13 @@
                         }
                         if (typeof isServingNeutralMedia !== 'undefined') isServingNeutralMedia = nextActive;
                         if (typeof neutralMediaChannel !== 'undefined') neutralMediaChannel = nextChannel;
+                        if (prevServingNeutral !== nextActive && typeof emitPlaybackDebug === 'function') {
+                            emitPlaybackDebug('info', 'neutral-media-state', {
+                                channel: nextChannel || prevNeutralChannel,
+                                active: nextActive,
+                                endedNeutral
+                            });
+                        }
                         if (startedNeutral && typeof adRecovery !== 'undefined' && typeof adRecovery.noteGap === 'function') {
                             adRecovery.noteGap(nextChannel);
                         }
@@ -994,9 +1112,21 @@
     }
 
     function hookWorkerFetch() {
-        const safeLog = (typeof console !== 'undefined' && typeof console.log === 'function') ? console.log.bind(console) : () => {};
-        const safeWarn = (typeof console !== 'undefined' && typeof console.warn === 'function') ? console.warn.bind(console) : safeLog;
-        const safeError = (typeof console !== 'undefined' && typeof console.error === 'function') ? console.error.bind(console) : safeLog;
+        const rawLog = (typeof console !== 'undefined' && typeof console.log === 'function') ? console.log.bind(console) : () => {};
+        const rawWarn = (typeof console !== 'undefined' && typeof console.warn === 'function') ? console.warn.bind(console) : rawLog;
+        const rawError = (typeof console !== 'undefined' && typeof console.error === 'function') ? console.error.bind(console) : rawLog;
+        const safeLog = (...args) => {
+            rawLog(...args);
+            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('log', ...args);
+        };
+        const safeWarn = (...args) => {
+            rawWarn(...args);
+            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('warn', ...args);
+        };
+        const safeError = (...args) => {
+            rawError(...args);
+            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('error', ...args);
+        };
 
         safeLog('hookWorkerFetch (interceptor)');
         const realFetch = fetch;
@@ -3238,7 +3368,7 @@
                     realFetch(url, options).then(async function (response) {
                         if (response.status !== 200) {
                             const isUsherV2 = urlStr.includes('/vod/v2');
-                            console.log('[VOD Unlock] Blocked (status ' + response.status + '), unlocking...', isUsherV2 ? '(usher v2)' : '(usher v1)');
+                            safeLog('[VOD Unlock] Blocked (status ' + response.status + '), unlocking...', isUsherV2 ? '(usher v2)' : '(usher v1)');
                             let vodId = '';
                             try {
                                 const parsedVodUrl = new URL(urlStr);
@@ -3251,7 +3381,7 @@
                             }
                             const playlist = await buildVodM3U8(vodId, isUsherV2);
                             if (playlist) {
-                                console.log('[VOD Unlock] SUCCESS');
+                                safeLog('[VOD Unlock] SUCCESS');
                                 self.postMessage({ key: 'VodUnlocked' });
                                 resolve(new Response(playlist, {
                                     status: 200,
@@ -3262,7 +3392,7 @@
                         }
                         resolve(response);
                     }).catch(function (err) {
-                        console.log('[VOD Unlock] Error:', err);
+                        safeLog('[VOD Unlock] Error:', err);
                         reject(err);
                     });
                 });
@@ -3538,7 +3668,7 @@
                                 parseMasterPlaylistVariants(encodingsM3u8, recoveredUrl || urlStr, streamInfo);
                             }
                         } catch (err) {
-                            console.error('Master playlist processing failed: ' + err);
+                            safeError('Master playlist processing failed: ' + err);
                         }
                         return new Response(encodingsM3u8, {
                             status: 200,
@@ -3609,7 +3739,18 @@
                     });
                 }
                 // Media & Variant M3U8 processing
+                const m3u8FetchStartMs = (typeof DebugEnabled !== 'undefined' && DebugEnabled) ? Date.now() : 0;
                 return realFetch(url, options).then(async function (response) {
+                    if (m3u8FetchStartMs > 0 && typeof emitWorkerDebugLog === 'function') {
+                        const elapsedMs = Date.now() - m3u8FetchStartMs;
+                        if (response.status !== 200 || elapsedMs >= 1500) {
+                            emitWorkerDebugLog(response.status !== 200 ? 'warn' : 'info', '[WorkerFetch] media-m3u8', {
+                                channel: channelName || '',
+                                status: response.status,
+                                elapsedMs
+                            });
+                        }
+                    }
                     if (response.status !== 200) {
                         try {
                             const retryResp = await realFetch(url, options);
@@ -3710,7 +3851,21 @@
                     claimedRestoreKey = null;
                 }
             };
+            const chunkFetchStartMs = (isMediaChunkReq && typeof DebugEnabled !== 'undefined' && DebugEnabled) ? Date.now() : 0;
             return realFetch(url, options).then(async function (response) {
+                if (chunkFetchStartMs > 0 && typeof emitWorkerDebugLog === 'function') {
+                    const elapsedMs = Date.now() - chunkFetchStartMs;
+                    if (!response || (response.status !== 200 && response.status !== 206) || elapsedMs >= 2000) {
+                        emitWorkerDebugLog(!response || (response.status !== 200 && response.status !== 206) ? 'warn' : 'info', '[WorkerFetch] media-chunk', {
+                            channel: channelName || '',
+                            status: response ? response.status : 0,
+                            elapsedMs,
+                            isTs: isTsChunkReq,
+                            isInit: isLikelyLiveInitReq,
+                            profile: preFetchProfile
+                        });
+                    }
+                }
                 if (response && response.status === 206) {
                     releaseRestoreClaim();
                     return response;
@@ -3865,6 +4020,13 @@
                 releaseRestoreClaim();
                 const isMediaChunk = reqMethod === 'GET' && (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
                 if (isMediaChunk && !urlWithoutQuery.endsWith('.m3u8')) {
+                    if (typeof emitWorkerDebugLog === 'function') {
+                        emitWorkerDebugLog('warn', '[WorkerFetch] media-chunk-non200-neutral-fallback', {
+                            channel: channelName || '',
+                            status: response ? response.status : 0,
+                            isTs: urlWithoutQuery.endsWith('.ts')
+                        });
+                    }
                     const isTs = urlWithoutQuery.endsWith('.ts');
                     const isInit = !isTs && (
                         (typeof AdInitMapCache !== 'undefined' && (AdInitMapCache.has(urlStr) || AdInitMapCache.has(urlWithoutQuery))) ||
@@ -3892,6 +4054,13 @@
                 }
                 const isMediaChunk = reqMethod === 'GET' && (urlWithoutQuery.endsWith('.mp4') || urlWithoutQuery.endsWith('.m4s') || urlWithoutQuery.endsWith('.ts'));
                 if (isMediaChunk && !urlWithoutQuery.endsWith('.m3u8')) {
+                    if (typeof emitWorkerDebugLog === 'function') {
+                        emitWorkerDebugLog('warn', '[WorkerFetch] media-chunk-error-neutral-fallback', {
+                            channel: channelName || '',
+                            error: err && err.message ? err.message : String(err),
+                            isTs: urlWithoutQuery.endsWith('.ts')
+                        });
+                    }
                     const isTs = urlWithoutQuery.endsWith('.ts');
                     const isInit = !isTs && (
                         (typeof AdInitMapCache !== 'undefined' && (AdInitMapCache.has(urlStr) || AdInitMapCache.has(urlWithoutQuery))) ||
@@ -5590,6 +5759,7 @@
                 }
             } else if (streamInfo.IsShowingAd) {
                 console.log('Finished blocking ads');
+                if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('info', 'Finished blocking ads');
                 streamInfo.IsShowingAd = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
@@ -5690,7 +5860,9 @@
                 textStr = backupM3u8;
                 if (variantState.activeBackupPlayerType != backupPlayerType) {
                     setVariantBackupPlayerType(backupPlayerType);
-                    console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType})`);
+                    const blockMsg = `Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType})`;
+                    console.log(blockMsg);
+                    if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('info', blockMsg);
                 } else {
                     setVariantBackupPlayerType(backupPlayerType);
                 }
@@ -5706,6 +5878,7 @@
             }
         } else if (streamInfo.IsShowingAd) {
             console.log('Finished blocking ads');
+            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('info', 'Finished blocking ads');
             streamInfo.IsShowingAd = false;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
@@ -5787,12 +5960,14 @@
             return result;
         } catch (err) {
             console.error('[TwitchAdBlocker] processM3U8 encountered an unexpected error, falling back safely:', err);
+            if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('error', '[TwitchAdBlocker] processM3U8 error:', err);
             try {
                 if (typeof stripAdSegments === 'function' && AdBlockEnabled) {
                     return stripAdSegments(textStr, false, streamInfo, url);
                 }
             } catch (stripErr) {
                 console.error('[TwitchAdBlocker] stripAdSegments fallback failed:', stripErr);
+                if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('error', '[TwitchAdBlocker] stripAdSegments fallback failed:', stripErr);
             }
             return textStr;
         }
@@ -6401,6 +6576,7 @@
                 } catch (error) {
                     if (!parentSignal?.aborted) {
                         console.warn('[TwitchAdBlocker] Backup unavailable:', playerType, error.name);
+                        if (typeof emitWorkerDebugLog === 'function') emitWorkerDebugLog('warn', '[TwitchAdBlocker] Backup unavailable:', playerType, error.name);
                     }
                 } finally {
                     clearTimeout(timeout);
@@ -6602,6 +6778,7 @@
                     }
                 } catch (e) {
                     console.log('[TwitchAdBlocker] Error parsing token JSON for sub status from worker', e);
+                    if (typeof emitMainDebug === 'function') emitMainDebug('interceptor', 'warn', '[TwitchAdBlocker] Error parsing token JSON for sub status from worker', e);
                 }
             }
 
@@ -6618,6 +6795,7 @@
             clearTimeout(timeoutId);
             if (err.name === 'AbortError') {
                 console.warn('[TwitchAdBlocker] Playback token request timed out');
+                if (typeof emitMainDebug === 'function') emitMainDebug('interceptor', 'warn', '[TwitchAdBlocker] Playback token request timed out');
             }
             return {
                 id: fetchRequest.id,
@@ -6679,6 +6857,96 @@
         };
     }
 
+    function createSeamlessSwapOverlayShield() {
+        const STYLE_ID = 'twitch-adblocker-seamless-swap-style';
+        const ACTIVE_CLASS = 'tw-ab-seamless-swap';
+        const MAX_DURATION_MS = 2200;
+        const SETTLE_AFTER_PLAYING_MS = 250;
+        let maxTimer = null;
+        let settleTimer = null;
+        let active = false;
+
+        const clearTimers = () => {
+            if (maxTimer !== null) {
+                try { clearTimeout(maxTimer); } catch {}
+                maxTimer = null;
+            }
+            if (settleTimer !== null) {
+                try { clearTimeout(settleTimer); } catch {}
+                settleTimer = null;
+            }
+        };
+
+        const ensureStyle = () => {
+            if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+            if (typeof document.getElementById === 'function' && document.getElementById(STYLE_ID)) return;
+            const target = document.head || document.documentElement;
+            if (!target || typeof target.appendChild !== 'function') return;
+            try {
+                const style = document.createElement('style');
+                style.id = STYLE_ID;
+                style.textContent = [
+                    `html.${ACTIVE_CLASS} [data-a-target="video-player"] .tw-loading-spinner,`,
+                    `html.${ACTIVE_CLASS} .video-player__overlay .tw-loading-spinner,`,
+                    `html.${ACTIVE_CLASS} [data-a-target="player-overlay-loading-spinner"],`,
+                    `html.${ACTIVE_CLASS} [data-test-selector="loading-spinner"],`,
+                    `html.${ACTIVE_CLASS} .player-loading-overlay {`,
+                    '  opacity: 0 !important;',
+                    '  visibility: hidden !important;',
+                    '  pointer-events: none !important;',
+                    '}'
+                ].join('\n');
+                target.appendChild(style);
+            } catch {}
+        };
+
+        const deactivate = () => {
+            clearTimers();
+            if (!active) return;
+            active = false;
+            try {
+                if (typeof document !== 'undefined' && document.documentElement?.classList) {
+                    document.documentElement.classList.remove(ACTIVE_CLASS);
+                }
+            } catch {}
+        };
+
+        const activate = (durationMs = MAX_DURATION_MS) => {
+            if (typeof document === 'undefined' || !document.documentElement?.classList) return;
+            ensureStyle();
+            clearTimers();
+            active = true;
+            try {
+                document.documentElement.classList.add(ACTIVE_CLASS);
+            } catch {}
+            if (typeof setTimeout === 'function') {
+                const tid = setTimeout(deactivate, Math.max(200, Number(durationMs) || MAX_DURATION_MS));
+                if (tid && typeof tid.unref === 'function') tid.unref();
+                maxTimer = tid;
+            }
+        };
+
+        const notifyPlaying = () => {
+            if (!active || settleTimer !== null) return;
+            if (typeof setTimeout === 'function') {
+                const tid = setTimeout(deactivate, SETTLE_AFTER_PLAYING_MS);
+                if (tid && typeof tid.unref === 'function') tid.unref();
+                settleTimer = tid;
+            } else {
+                deactivate();
+            }
+        };
+
+        return {
+            activate,
+            notifyPlaying,
+            deactivate,
+            isActive: () => active
+        };
+    }
+
+    const seamlessSwapShield = createSeamlessSwapOverlayShield();
+
     function createHighResQualitySwapController({
         getPlayerAndState: getPlayerFn,
         isEnabled,
@@ -6687,6 +6955,8 @@
         getVideoQualityStorage,
         setVideoQualityStorage,
         onSwapped,
+        onQualityTransition,
+        onCancelled,
         report
     }) {
         let activeSwap = null;
@@ -6875,6 +7145,9 @@
             if (!reTarget) return false;
             activeSwap.coldStartGuardUntil = 0;
             clearColdStartGuardTimer();
+            if (typeof onQualityTransition === 'function') {
+                try { onQualityTransition('coldstart-reapply', activeSwap.channel); } catch {}
+            }
             preserveVideoQualityStorage(() => {
                 player.setQuality(reTarget);
             });
@@ -7042,6 +7315,9 @@
                 activeSwap.swappedToName = targetQ.name;
                 activeSwap.swappedToFingerprint = targetFp;
             }
+            if (typeof onQualityTransition === 'function') {
+                try { onQualityTransition('swap-to-clean', liveCh); } catch {}
+            }
             preserveVideoQualityStorage(() => {
                 player.setQuality(targetQ);
             });
@@ -7106,6 +7382,9 @@
                 }
                 let restored = false;
                 if (saved.wasAuto === true && typeof player.setAutoQualityMode === 'function') {
+                    if (typeof onQualityTransition === 'function') {
+                        try { onQualityTransition('restore', saved.channel); } catch {}
+                    }
                     preserveVideoQualityStorage(() => {
                         player.setAutoQualityMode(true);
                     });
@@ -7118,6 +7397,9 @@
                             qualities.find(q => q && (Number(q.height) || 0) === saved.originalQualityHeight && (Number(q.framerate) || 0) === saved.originalQualityFramerate && (!saved.originalQualityCodecs || q.codecs === saved.originalQualityCodecs)) ||
                             qualities.find(q => q && q.name === saved.originalQualityName && (Number(q.height) || 0) === saved.originalQualityHeight);
                         if (targetRestore) {
+                            if (typeof onQualityTransition === 'function') {
+                                try { onQualityTransition('restore', saved.channel); } catch {}
+                            }
                             preserveVideoQualityStorage(() => {
                                 player.setQuality(targetRestore);
                             });
@@ -7136,6 +7418,9 @@
                 activeSwap = null;
                 clearPendingSwap();
                 clearColdStartGuardTimer();
+                if (typeof onCancelled === 'function') {
+                    try { onCancelled(); } catch {}
+                }
                 if (hadSwap) {
                     postWorkerMessage('CancelHighResPoll', {});
                 }
@@ -7189,7 +7474,23 @@
                 adRecovery.noteGap(ch);
             }
         },
-        report: (event, detail) => console.info('[TwitchAdBlocker Diagnostic]', event, detail || '')
+        onQualityTransition: () => {
+            if (typeof noteQualitySwapTransition === 'function') {
+                noteQualitySwapTransition(Date.now());
+            }
+            if (typeof seamlessSwapShield !== 'undefined' && typeof seamlessSwapShield.activate === 'function') {
+                seamlessSwapShield.activate(2200);
+            }
+        },
+        onCancelled: () => {
+            if (typeof seamlessSwapShield !== 'undefined' && typeof seamlessSwapShield.deactivate === 'function') {
+                seamlessSwapShield.deactivate();
+            }
+        },
+        report: (event, detail) => {
+            console.info('[TwitchAdBlocker Diagnostic]', event, detail || '');
+            if (typeof emitMainDebug === 'function') emitMainDebug('diagnostic', 'info', '[TwitchAdBlocker Diagnostic]', event, detail || '');
+        }
     });
 
     // Retry only a stalled live player after a positively identified blocked ad.
@@ -7358,6 +7659,13 @@
             const current = getPlayerAndState();
             if (!current?.player) throw new Error('Player unavailable');
             const isHardReset = Boolean(opts && opts.hardReset === true);
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('warn', 'ad-recovery-reload', {
+                    hardReset: isHardReset,
+                    reason: opts?.reason || 'unknown',
+                    ...(typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(current.player, current.state, current.player.getHTMLVideoElement?.()) : {})
+                });
+            }
             if (isHardReset && typeof current.state?.setSrc === 'function') {
                 postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: true });
                 current.state.setSrc({ isNewMediaPlayerInstance: false, refreshAccessToken: true });
@@ -7393,7 +7701,10 @@
             }
             playerForMonitoringBuffering = null;
         },
-        report: event => console.info('[TwitchAdBlocker Diagnostic]', event)
+        report: event => {
+            console.info('[TwitchAdBlocker Diagnostic]', event);
+            if (typeof emitMainDebug === 'function') emitMainDebug('diagnostic', 'info', '[TwitchAdBlocker Diagnostic]', event);
+        }
     });
 
     let lastTwitchPlayerReloadTime = 0;
@@ -7451,6 +7762,12 @@
             }
         };
         if (isPausePlay) {
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('info', 'doTwitchPlayerTask-seek', {
+                    ...(typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(player, playerState, video) : {}),
+                    bufferDuration: player.getBufferDuration ? player.getBufferDuration() : undefined
+                });
+            }
             seekVideoIntoLiveBuffer(video, 2.2, 1.5);
             return;
         }
@@ -7460,6 +7777,12 @@
                 return;
             }
             lastTwitchPlayerReloadTime = now;
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('warn', 'doTwitchPlayerTask-reload', {
+                    ...(typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(player, playerState, video) : {}),
+                    bufferDuration: player.getBufferDuration ? player.getBufferDuration() : undefined
+                });
+            }
             postTwitchWorkerMessage('TriggeredPlayerReload', { isNewMediaPlayerInstance: false });
             if (typeof playerState.setSrc === 'function') {
                 playerState.setSrc({ isNewMediaPlayerInstance: false, refreshAccessToken: true });
@@ -7585,6 +7908,14 @@
     let lastObservedHealVideo = null;
     let lastObservedHealTime = -1;
     let lastObservedHealAdvancedAt = 0;
+    let lastHighResQualitySwapAt = 0;
+    let lastStuckSeekVideo = null;
+    let lastStuckSeekTime = -1;
+    let lastStuckSeekSince = 0;
+
+    function noteQualitySwapTransition(ts = Date.now()) {
+        lastHighResQualitySwapAt = ts;
+    }
 
     function readLatestBufferedRange(video) {
         try {
@@ -7639,6 +7970,9 @@
         if (typeof console !== 'undefined' && typeof console.info === 'function') {
             console.info('[TwitchAdBlocker Diagnostic]', 'timestamp-desync-recovery');
         }
+        if (typeof emitMainDebug === 'function') {
+            emitMainDebug('diagnostic', 'warn', '[TwitchAdBlocker Diagnostic]', 'timestamp-desync-recovery');
+        }
         return true;
     }
 
@@ -7655,7 +7989,7 @@
             return false;
         }
         const video = player.getHTMLVideoElement?.();
-        if (!video || video.seeking || video.ended) {
+        if (!video || video.ended) {
             lastObservedHealTime = -1;
             lastObservedHealAdvancedAt = 0;
             return false;
@@ -7666,6 +8000,68 @@
             return false;
         }
         const { lastIdx, latestStart, latestEnd, currentTime } = range;
+
+        if (video.seeking) {
+            lastObservedHealTime = -1;
+            lastObservedHealAdvancedAt = 0;
+            const recentQualitySwap = lastHighResQualitySwapAt > 0 && (now - lastHighResQualitySwapAt) < 10000;
+            if (!recentQualitySwap) {
+                lastStuckSeekVideo = null;
+                lastStuckSeekTime = -1;
+                lastStuckSeekSince = 0;
+                return false;
+            }
+            if (video !== lastStuckSeekVideo || Math.abs(currentTime - lastStuckSeekTime) > 0.02) {
+                lastStuckSeekVideo = video;
+                lastStuckSeekTime = currentTime;
+                lastStuckSeekSince = now;
+            }
+            const stuckSeekMs = lastStuckSeekSince > 0 ? (now - lastStuckSeekSince) : 0;
+            const isLowRs = video.readyState !== undefined && video.readyState <= 1;
+            let inDeadOrNoPriorRange = lastIdx === 0;
+            if (!inDeadOrNoPriorRange) {
+                inDeadOrNoPriorRange = true;
+                try {
+                    for (let i = 0; i < lastIdx; i++) {
+                        const rStart = video.buffered.start(i);
+                        const rEnd = video.buffered.end(i);
+                        if (currentTime >= rStart - 0.05 && currentTime < rEnd - 0.35) {
+                            inDeadOrNoPriorRange = false;
+                            break;
+                        }
+                    }
+                } catch {}
+            }
+            if (isLowRs &&
+                inDeadOrNoPriorRange &&
+                currentTime < latestStart - 0.05 &&
+                latestEnd > latestStart + 0.5 &&
+                (isWaitingOrFrozen || stuckSeekMs >= 150) &&
+                (now - lastLiveGapHealTime) >= 500) {
+                const targetTime = (latestEnd - latestStart) > 4.0
+                    ? computeLiveBufferTarget(latestStart, latestEnd, 3.0)
+                    : (latestStart + 0.1);
+                lastLiveGapHealTime = now;
+                lastStuckSeekSince = 0;
+                if (typeof emitPlaybackDebug === 'function') {
+                    emitPlaybackDebug('info', 'heal-gap-post-swap-seeking', {
+                        from: Number(currentTime.toFixed(3)),
+                        to: Number(targetTime.toFixed(3)),
+                        latestStart: Number(latestStart.toFixed(2)),
+                        latestEnd: Number(latestEnd.toFixed(2)),
+                        rs: video.readyState,
+                        stuckSeekMs,
+                        playerState: player.getState?.()
+                    });
+                }
+                seekAndResumeLiveVideo(video, targetTime);
+                return true;
+            }
+            return false;
+        }
+        lastStuckSeekVideo = null;
+        lastStuckSeekTime = -1;
+        lastStuckSeekSince = 0;
 
         if (video !== lastObservedHealVideo) {
             lastObservedHealVideo = video;
@@ -7689,6 +8085,15 @@
         // 0. Timestamp-desync sanity cap: never jump video.currentTime by hours (> 3600s);
         // trigger a clean setSrc recovery instead.
         if (latestStart > currentTime + 3600 || currentTime > latestEnd + 3600) {
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('warn', 'heal-gap-timestamp-desync', {
+                    currentTime: Number(currentTime.toFixed(3)),
+                    latestStart: Number(latestStart.toFixed(2)),
+                    latestEnd: Number(latestEnd.toFixed(2)),
+                    playerState: playerStateName,
+                    rs: video.readyState
+                });
+            }
             return triggerTimestampDesyncRecovery(player, state, now);
         }
 
@@ -7698,12 +8103,28 @@
             lastLiveGapHealTime = now;
             if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
             if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('info', 'heal-gap-stranded-ahead', {
+                    from: Number(currentTime.toFixed(3)),
+                    to: Number(targetTime.toFixed(3)),
+                    latestStart: Number(latestStart.toFixed(2)),
+                    latestEnd: Number(latestEnd.toFixed(2)),
+                    rs: video.readyState,
+                    frozenMs: frozenDurationMs,
+                    playerState: playerStateName
+                });
+            }
             seekAndResumeLiveVideo(video, targetTime);
             return true;
         }
 
         // 2. Disjoint MSE TimeRanges or currentTime stranded before the latest buffered range
         if (currentTime < latestStart - 0.05 && latestEnd > latestStart + 0.5) {
+            const servingNeutralNow = (typeof isServingNeutralMedia !== 'undefined' && Boolean(isServingNeutralMedia));
+            const isTinyStartupNeutralBuffer = currentTime < 0.05 && video.paused && servingNeutralNow && (latestEnd - latestStart) < 1.5 && frozenDurationMs < 1500;
+            if (isTinyStartupNeutralBuffer) {
+                return false;
+            }
             const strippingActive = (typeof isActivelyStrippingAds !== 'undefined' && Boolean(isActivelyStrippingAds));
             const adStripEndedAt = (typeof lastAdStrippingEndedTime !== 'undefined' && lastAdStrippingEndedTime > 0) ? lastAdStrippingEndedTime : 0;
             const neutralEndedAt = (typeof lastNeutralMediaEndedTime !== 'undefined' && lastNeutralMediaEndedTime > 0) ? lastNeutralMediaEndedTime : 0;
@@ -7729,6 +8150,18 @@
                 lastLiveGapHealTime = now;
                 if (typeof lastAdStrippingEndedTime !== 'undefined') lastAdStrippingEndedTime = 0;
                 if (typeof lastNeutralMediaEndedTime !== 'undefined') lastNeutralMediaEndedTime = 0;
+                if (typeof emitPlaybackDebug === 'function') {
+                    emitPlaybackDebug('info', 'heal-gap-disjoint', {
+                        from: Number(currentTime.toFixed(3)),
+                        to: Number(targetTime.toFixed(3)),
+                        latestStart: Number(latestStart.toFixed(2)),
+                        latestEnd: Number(latestEnd.toFixed(2)),
+                        rs: video.readyState,
+                        frozenMs: frozenDurationMs,
+                        recentlyEndedAdStrip,
+                        playerState: playerStateName
+                    });
+                }
                 seekAndResumeLiveVideo(video, targetTime);
                 return true;
             }
@@ -7738,6 +8171,14 @@
         const minAutoPlayBuf = currentTime < 1.0 ? 1.5 : 3.0;
         if (video.paused && !player.isPaused?.() && (video.readyState >= 3 || (latestEnd - currentTime) >= minAutoPlayBuf)) {
             lastLiveGapHealTime = now;
+            if (typeof emitPlaybackDebug === 'function') {
+                emitPlaybackDebug('info', 'heal-gap-paused-resume', {
+                    t: Number(currentTime.toFixed(3)),
+                    latestEnd: Number(latestEnd.toFixed(2)),
+                    rs: video.readyState,
+                    playerState: playerStateName
+                });
+            }
             if (typeof video.play === 'function') {
                 try { video.play().catch(() => {}); } catch {}
             }
@@ -7751,6 +8192,17 @@
             const targetTime = computeLiveBufferTarget(latestStart, latestEnd, 3.0);
             if (targetTime > currentTime + 1.0) {
                 lastLiveGapHealTime = now;
+                if (typeof emitPlaybackDebug === 'function') {
+                    emitPlaybackDebug('info', 'heal-gap-contiguous-stall', {
+                        from: Number(currentTime.toFixed(3)),
+                        to: Number(targetTime.toFixed(3)),
+                        latestStart: Number(latestStart.toFixed(2)),
+                        latestEnd: Number(latestEnd.toFixed(2)),
+                        rs: video.readyState,
+                        frozenMs: frozenDurationMs,
+                        playerState: playerStateName
+                    });
+                }
                 seekAndResumeLiveVideo(video, targetTime);
                 return true;
             }
@@ -7763,11 +8215,71 @@
             return;
         }
         video.__twitchGapListenerAttached = true;
-        const onWaitingOrStalled = () => {
+        const onWaitingOrStalled = (evt) => {
             try {
                 const current = getPlayerAndState();
+                const nowMs = Date.now();
+                if (!video.__twitchDebugStallStartAt) {
+                    video.__twitchDebugStallStartAt = nowMs;
+                }
+                if (typeof emitPlaybackDebug === 'function') {
+                    const curT = Number.isFinite(video.currentTime) ? Number(video.currentTime.toFixed(2)) : -1;
+                    const evtType = evt && evt.type ? evt.type : 'waiting';
+                    const isDupWaiting = video.__twitchLastWaitingLogAt &&
+                        (nowMs - video.__twitchLastWaitingLogAt) < 250 &&
+                        video.__twitchLastWaitingLogT === curT &&
+                        video.__twitchLastWaitingLogRs === video.readyState &&
+                        video.__twitchLastWaitingLogType === evtType;
+                    if (!isDupWaiting) {
+                        video.__twitchLastWaitingLogAt = nowMs;
+                        video.__twitchLastWaitingLogT = curT;
+                        video.__twitchLastWaitingLogRs = video.readyState;
+                        video.__twitchLastWaitingLogType = evtType;
+                        emitPlaybackDebug('warn', 'video-' + evtType,
+                            typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(current?.player, current?.state, video) : {});
+                    }
+                }
                 if (current?.player && current?.state) {
                     healLivePlaybackGap(current.player, current.state, true);
+                }
+            } catch {}
+        };
+        const onPlaying = () => {
+            try {
+                if (typeof seamlessSwapShield !== 'undefined' && typeof seamlessSwapShield.notifyPlaying === 'function' && video.readyState >= 3) {
+                    seamlessSwapShield.notifyPlaying();
+                }
+                if (video.__twitchDebugStallStartAt > 0) {
+                    const stallDurationMs = Date.now() - video.__twitchDebugStallStartAt;
+                    video.__twitchDebugStallStartAt = 0;
+                    if (typeof emitPlaybackDebug === 'function') {
+                        const current = getPlayerAndState();
+                        emitPlaybackDebug('info', 'video-playing-resumed', {
+                            stallDurationMs,
+                            ...(typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(current?.player, current?.state, video) : {})
+                        });
+                    }
+                }
+            } catch {}
+        };
+        const onMediaError = () => {
+            try {
+                if (typeof seamlessSwapShield !== 'undefined' && typeof seamlessSwapShield.deactivate === 'function') {
+                    seamlessSwapShield.deactivate();
+                }
+                if (typeof emitPlaybackDebug === 'function') {
+                    const current = getPlayerAndState();
+                    emitPlaybackDebug('error', 'video-error',
+                        typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(current?.player, current?.state, video) : {});
+                }
+            } catch {}
+        };
+        const onEmptied = () => {
+            try {
+                if (typeof emitPlaybackDebug === 'function') {
+                    const current = getPlayerAndState();
+                    emitPlaybackDebug('info', 'video-emptied',
+                        typeof readVideoDebugSnapshot === 'function' ? readVideoDebugSnapshot(current?.player, current?.state, video) : {});
                 }
             } catch {}
         };
@@ -7781,6 +8293,9 @@
         };
         video.addEventListener('waiting', onWaitingOrStalled, { passive: true });
         video.addEventListener('stalled', onWaitingOrStalled, { passive: true });
+        video.addEventListener('playing', onPlaying, { passive: true });
+        video.addEventListener('error', onMediaError, { passive: true });
+        video.addEventListener('emptied', onEmptied, { passive: true });
         video.addEventListener('timeupdate', onTimeOrProgress, { passive: true });
         video.addEventListener('progress', onTimeOrProgress, { passive: true });
     }
@@ -7903,11 +8418,13 @@
                 if (isPlaybackAccessTokenQuery) {
                     fetchPromise = fetchPromise.catch(async (fetchErr) => {
                         console.warn('[TwitchAdBlocker] PlaybackAccessToken fetch error, retrying safely:', fetchErr);
+                        if (typeof emitMainDebug === 'function') emitMainDebug('interceptor', 'warn', '[TwitchAdBlocker] PlaybackAccessToken fetch error, retrying safely:', fetchErr);
                         try {
                             const retryResp = await activeRealFetch.apply(selfContext, [url, fetchOptions, ...args]);
                             if (retryResp) return retryResp;
                         } catch (retryErr) {
                             console.error('[TwitchAdBlocker] PlaybackAccessToken retry failed:', retryErr);
+                            if (typeof emitMainDebug === 'function') emitMainDebug('interceptor', 'error', '[TwitchAdBlocker] PlaybackAccessToken retry failed:', retryErr);
                         }
                         throw fetchErr;
                     });
@@ -7992,8 +8509,10 @@
     try {
         hookWindowWorker();
         console.log('[TwitchAdBlocker] Worker hook installed successfully');
+        emitMainDebug('interceptor', 'info', '[TwitchAdBlocker] Worker hook installed successfully');
     } catch (error) {
         console.error('[TwitchAdBlocker] Worker hook failed:', error);
+        emitMainDebug('interceptor', 'error', '[TwitchAdBlocker] Worker hook failed:', error);
     }
     if (PlayerBufferingFix) {
         const bufferingTimer = setTimeout(monitorPlayerBuffering, PlayerBufferingDelay);
@@ -8014,8 +8533,15 @@
                     VodUnlockEnabled = settings.vodUnlockEnabled !== false;
                     if (typeof window !== 'undefined') window.VodUnlockEnabled = VodUnlockEnabled;
                 }
+                if (typeof settings.debugEnabled !== 'undefined') {
+                    DebugEnabled = settings.debugEnabled === true;
+                    if (typeof window !== 'undefined') window.DebugEnabled = DebugEnabled;
+                }
                 postTwitchWorkerMessage('UpdateSettings', settings);
                 if (adBlockDisabledNow && typeof highResQualitySwap !== 'undefined' && typeof highResQualitySwap.handleRestore === 'function') {
+                    if (typeof seamlessSwapShield !== 'undefined' && typeof seamlessSwapShield.deactivate === 'function') {
+                        seamlessSwapShield.deactivate();
+                    }
                     highResQualitySwap.handleRestore({ reason: 'adblock-disabled', allowWhenDisabled: true });
                 }
             }

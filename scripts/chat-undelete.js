@@ -8,18 +8,34 @@
 
     // Routine lifecycle messages are opt-in to keep the Twitch console quiet.
     const nativeConsole = globalThis.console;
-    const debugEnabled = (() => {
+    let debugEnabled = (() => {
         try {
             return typeof localStorage !== 'undefined' && localStorage !== null && localStorage.getItem('twDebug') === 'true';
         } catch (e) {
             return false;
         }
     })();
-    const console = {
-        log: (...args) => { if (debugEnabled) nativeConsole.log(...args); },
-        warn: (...args) => nativeConsole.warn(...args),
-        error: (...args) => nativeConsole.error(...args)
+    const forwardDebug = (level, args) => {
+        if (typeof window !== 'undefined' && window.__twitchAdBlockerDebug && typeof window.__twitchAdBlockerDebug.log === 'function') {
+            window.__twitchAdBlockerDebug.log('chat-undelete', level, ...args);
+        }
     };
+    const console = {
+        log: (...args) => { if (debugEnabled) nativeConsole.log(...args); forwardDebug('log', args); },
+        warn: (...args) => { nativeConsole.warn(...args); forwardDebug('warn', args); },
+        error: (...args) => { nativeConsole.error(...args); forwardDebug('error', args); }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('message', (event) => {
+            if (!event || event.source !== window || !event.data) return;
+            if (event.data.type === 'TWITCH_ADBLOCK_SETTINGS' && event.data.settings) {
+                if (typeof event.data.settings.debugEnabled !== 'undefined') {
+                    debugEnabled = event.data.settings.debugEnabled === true;
+                }
+            }
+        });
+    }
 
     console.log('[ChatUndelete] Extension script initialized v2.0 (Aria-Label strategy)');
 
